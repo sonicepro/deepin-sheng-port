@@ -1,0 +1,203 @@
+#!/usr/bin/env python3
+# sheng-pwrkey-locked
+# ---------------------------------------------------------------------------
+# sheng / openKylin 3.0 — let the power key blank the panel on the LOCK SCREEN.
+#
+# Why this exists
+# ---------------
+# The power-key "关闭显示器" action is handled by ukui-settings-daemon's media-keys
+# plugin, which *deliberately ignores* the power key while the screen is locked
+# (it checks getScreenLockState()).  Consequence on sheng: after waking to the
+# lock screen, pressing power does nothing — the panel stays lit.
+#
+# This daemon fills exactly that gap and nothing else:
+#   * it only acts when the session is LOCKED, and
+#   * only when the panel was ON just before the press (so a press that wakes a
+#     dark screen is left to the compositor and is never re-blanked).
+# When the session is unlocked it does nothing at all — media-keys owns the key
+# there, so the two never double-handle a press.
+#
+# It only *reads* /dev/input/event* (never EVIOCGRAB: grabbing the touch/keyboard
+# nodes broke touch input once — see 息屏立即亮屏_根因分析.md).
+# ---------------------------------------------------------------------------
+import fcntl
+import glob
+import os
+import select
+import struct
+import subprocess
+import sys
+import time
+
+EVIOCGNAME = 0x81004506
+EV_KEY = 1
+KEY_POWER = 116
+
+DPMS_CANDIDATES = ["/sys/class/drm/card0/card0-DSI-1/dpms"]
+TOGGLE = "/usr/local/bin/sheng-screen-toggle"
+DEBOUNCE = 0.7          # ignore a second press within this window
+POLL = 0.1              # how often we sample the panel state while idle
+
+# resolved once: globbing on every poll is what made an earlier version cost ~1 % CPU
+DPMS_NODES = DPMS_CANDIDATES + sorted(glob.glob("/sys/class/drm/card*-DSI-1/dpms"))
+
+
+def log(msg):
+    sys.stderr.write("%s sheng-pwrkey-locked: %s\n"
+                     % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    sys.stderr.flush()
+
+
+def rd(path):
+    try:
+        with open(path) as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def panel_on():
+    for node in DPMS_NODES:
+        val = rd(node)
+        if val is not None:
+            return val.lower() == "on"
+    return True
+
+
+_lock_cache = [0.0, None]
+
+
+def session_locked():
+    """Cached GetLockState (ukui-screensaver).  Unknown -> treat as unlocked."""
+    now = time.time()
+    if now - _lock_cache[0] < 0.25 and _lock_cache[1] is not None:
+        return _lock_cache[1]
+    val = False
+    try:
+        out = subprocess.run(
+            ["dbus-send", "--session", "--print-reply",
+             "--dest=org.ukui.ScreenSaver", "/",
+             "org.ukui.ScreenSaver.GetLockState"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=2
+        ).stdout.decode("utf-8", "replace")
+        val = "boolean true" in out
+    except Exception:
+        val = False
+    _lock_cache[0] = now
+    _lock_cache[1] = val
+    return val
+
+
+def open_power_nodes():
+    """(path, fh, name) for every evdev node that is a power key."""
+    out = []
+    for dev in sorted(glob.glob("/dev/input/event*")):
+        try:
+            fh = open(dev, "rb", buffering=0)
+        except OSError:
+            continue
+        try:
+            buf = bytearray(256)
+            n = fcntl.ioctl(fh.fileno(), EVIOCGNAME, buf)
+            name = bytes(buf[:n]).split(b"\x00")[0].decode("utf-8", "replace")
+        except Exception:
+            name = ""
+        if "pwr" in name.lower():
+            out.append((dev, fh, name))
+        else:
+            fh.close()
+    return out
+
+
+def blank():
+    try:
+        subprocess.Popen([TOGGLE], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True)
+        log("locked + panel on -> blanked")
+    except Exception as exc:
+        log("cannot run %s: %s" % (TOGGLE, exc))
+
+
+def main():
+    nodes = {}                       # path -> (fh, name)
+    for path, fh, name in open_power_nodes():
+        nodes[path] = (fh, name)
+    if nodes:
+        log("watching %s" % ", ".join(n for _, n in nodes.values()))
+    else:
+        log("no power-key evdev node yet, waiting")
+    last_press = 0.0
+    next_rescan = time.time() + 2.0
+    while True:
+        # Panel state *before* the press decides what a press means:
+        #   on  -> blank (this daemon's job, on the lock screen)
+        #   off -> leave it to the compositor (wake)
+        was_on = panel_on()
+        now = time.time()
+        if now >= next_rescan:                  # pick up hot-plugged / drop dead nodes
+            next_rescan = now + 2.0
+            for path in [p for p in nodes if not os.path.exists(p)]:
+                fh, _ = nodes.pop(path)
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+                log("%s went away" % path)
+            for path, fh, name in open_power_nodes():
+                if path in nodes:
+                    fh.close()
+                else:
+                    nodes[path] = (fh, name)
+                    log("watching %s" % name)
+        ready = []
+        if nodes:
+            try:
+                ready, _, _ = select.select([fh for fh, _ in nodes.values()],
+                                            [], [], POLL)
+            except Exception:
+                time.sleep(POLL)
+        path_of = {fh.fileno(): path for path, (fh, _) in nodes.items()}
+        for fh in ready:
+            data = b""
+            while len(data) < 24:
+                try:
+                    chunk = os.read(fh.fileno(), 24 - len(data))
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    break
+                data += chunk
+            if len(data) < 24:
+                # dead/hung-up node (device unplugged): stop watching it, otherwise
+                # select() reports it readable forever and we spin at 100 % CPU.
+                path = path_of.get(fh.fileno())
+                if path and path in nodes:
+                    dead, _ = nodes.pop(path)
+                    try:
+                        dead.close()
+                    except OSError:
+                        pass
+                    log("%s went away" % path)
+                continue
+            etype, code, value = struct.unpack_from("HHi", data, 16)
+            if etype != EV_KEY or code != KEY_POWER or value != 1:
+                continue
+            now = time.time()
+            if now - last_press < DEBOUNCE:
+                continue
+            last_press = now
+            locked = session_locked()
+            if not was_on:
+                log("press ignored (panel was off -> it is a wake)")
+                continue          # this press wakes a dark panel
+            if not locked:
+                log("press ignored (session unlocked -> media-keys owns it)")
+                continue          # media-keys handles the power key when unlocked
+            blank()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        pass

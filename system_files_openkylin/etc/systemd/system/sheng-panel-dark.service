@@ -1,0 +1,15 @@
+[Unit]
+Description=Sheng panel-dark (keep the backlight off while a blank is in flight, so a stray touch event cannot flash the panel)
+Documentation=file:///usr/local/bin/sheng-panel-dark
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sheng-panel-dark
+Restart=always
+RestartSec=2
+Nice=5
+CPUSchedulingPolicy=batch
+
+[Install]
+WantedBy=multi-user.target

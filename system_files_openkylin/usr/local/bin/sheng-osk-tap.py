@@ -1,27 +1,30 @@
 #!/usr/bin/env python3
-# sheng-osk-tap — open the on-screen keyboard on a DOUBLE-tap.
+# sheng-osk-tap — open the on-screen keyboard on a DOUBLE-TAP of a focused text field.
 #
 # openKylin's on-screen keyboard (kylin-virtual-keyboard, driven by fcitx5)
-# otherwise pops whenever a text field gains focus — including when a UI
+# otherwise pops whenever a text field gains focus, including when a UI
 # auto-focuses a field (e.g. WeChat switching chats). The companion LD_PRELOAD
-# gate (sheng-osk-gate.so) swallows that automatic pop.
+# gate (sheng-osk-gate.so) swallows that automatic pop and records whether a text
+# field is currently focused ($XDG_RUNTIME_DIR/sheng-osk-textactive).
 #
 # This daemon reads the touchscreen (Linux MT protocol B — read-only, never
-# grabs) and opens the keyboard only on a deliberate DOUBLE-tap: two clean taps
-# (short, almost no movement) close together in time and space. A single tap —
-# tapping a friend in a list, a button, scrolling, dragging — does nothing.
+# grabs) and opens the keyboard only on a deliberate DOUBLE-TAP: two clean taps
+# close together in time and space, while a text field is focused and the
+# keyboard is not already up. A single tap — tapping a friend in a list, a
+# button, scrolling, dragging — does nothing.
 #
 # env: OSK_TAP_DRYRUN=1  -> don't call D-Bus, just log (for testing)
 
 import glob
 import os
 import struct
+import subprocess
 import sys
 import time
 
 # ---- tunables (touch units: X 0..30480, Y 0..20320; ~10x screen px) ----
 DEVICE_NAME      = "NVTCapacitiveTouchScreen"
-MAX_TAP_DURATION = 0.35    # a single tap = finger down..up within this (seconds)
+MAX_TAP_DURATION = 0.35    # a tap = finger down..up within this (seconds)
 MAX_TAP_MOVE     = 260     # ...and moving no further than this (touch units)
 DBL_TAP_GAP      = 0.45    # max time between the two taps of a double-tap
 DBL_TAP_DIST     = 350     # max distance between the two taps (touch units)
@@ -48,7 +51,7 @@ EVENT = struct.Struct("llHHi")   # struct input_event (64-bit timeval)
 
 
 def log(msg):
-    sys.stderr.write("sheng-osk-tap: %s\n" % msg)
+    sys.stderr.write("sheng-osk-tap: [%.3f] %s\n" % (time.monotonic(), msg))
     sys.stderr.flush()
 
 
@@ -88,6 +91,21 @@ def is_visible():
 
 
 def show_keyboard():
+    # kvk (kylin-virtual-keyboard) is a separate process; if it died or never
+    # autostarted, relaunch it so the keyboard can actually appear.
+    try:
+        # NOTE: must be `-f` with the full path anchor. `pgrep -x` matches the
+        # 15-char process-name truncation, and "kylin-virtual-keyboard" is 21
+        # chars, so `-x` ALWAYS returns nothing -> the self-heal below fired on
+        # every single show, spawning a doomed duplicate process + sleep(1.0).
+        subprocess.check_output(["pgrep", "-f", "^/usr/bin/kylin-virtual-keyboard"])
+    except Exception:
+        try:
+            subprocess.Popen(["/usr/bin/kylin-virtual-keyboard"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(1.0)   # let it register its D-Bus name
+        except Exception:
+            pass
     _bus().call_sync(DBUS_NAME, DBUS_PATH, DBUS_IFACE, DBUS_METHOD,
                      None, None, 0, -1, None)
 
@@ -147,20 +165,18 @@ def run(dev, dry):
                                 if active != "1":
                                     log("double-tap(%d,%d) -> skip (no text field focused)"
                                         % (x, y))
-                                elif vis is False:
-                                    log("double-tap(%d,%d) -> show (text field focused)"
+                                elif vis is True:
+                                    log("double-tap(%d,%d) -> skip (already visible)"
                                         % (x, y))
+                                else:
+                                    log("double-tap(%d,%d) -> show" % (x, y))
                                     if not dry:
                                         try:
                                             show_keyboard()
                                         except Exception as e:
                                             log("   D-Bus call failed: %r" % (e,))
-                                else:
-                                    log("double-tap(%d,%d) -> skip (already visible)"
-                                        % (x, y))
                             else:
                                 last_tap = (now, x, y)
-                                log("tap(%d,%d) (waiting for 2nd)" % (x, y))
                         gest = None
                     elif n >= 2:
                         gest = None   # multi-finger: not a tap

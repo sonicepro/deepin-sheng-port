@@ -1,0 +1,16 @@
+[Unit]
+Description=Sheng backlight hold (keep bl_power=0 while the panel is blanked, so the NVT touch controller never fw-resets and the panel cannot relight itself)
+Documentation=file:///usr/local/bin/sheng-backlight-hold
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sheng-backlight-hold
+Restart=always
+RestartSec=2
+Nice=5
+# sysfs polling only; keep it out of the way of the compositor
+CPUSchedulingPolicy=batch
+
+[Install]
+WantedBy=multi-user.target

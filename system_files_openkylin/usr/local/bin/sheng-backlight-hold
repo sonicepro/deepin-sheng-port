@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+# sheng-backlight-hold  —— 已否决，不要安装（构建脚本 6g-2 已改为不安装）
+# ===========================================================================
+# 结论（2026-10-20，A/B 实测）：这个守护进程对"熄屏后立刻又亮"没用。
+#   * 停掉它：4 次熄屏 → 2 次 NVT 固件复位
+#   * 开着它：4 次熄屏 → 1 次
+#   * 手动 `echo 4 > bl_power`（dpms 仍为 On）**不会**触发固件复位
+#   → 复位来自"熄屏/触摸挂起"这条路径，不是背光电源跌落；钉 bl_power 只是白白让
+#     背光 IC 在熄屏期间保持供电。
+# 真正有效的是 sheng-screen-toggle 里的做法：关屏前先 EVIOCGRAB 抓触摸节点，
+# 让触摸主控复位期间吐出的伪输入事件根本到不了 kylin-wlcom。
+# 文件保留仅作记录，勿安装。
+# ===========================================================================
+#
+# 原始思路（已证伪，留档）：
+# Blanking the panel makes kylin-wlcom issue an FBIOBLANK; the kernel's fb-blank
+# notifier then powers the backlight supply down (bl_power = 4) ...
+#
+#     [NVT-ts-spi] Recover for fw reset, FD
+#     xiaomi-sheng-thp: THP stream stalled; released active inputs
+#     ... ~1.5-3 s later the driver re-acquires the controller and emits a bare
+#     ABS_MT_TRACKING_ID
+#
+# kylin-wlcom treats any input event as "user activity", so the panel it had
+# just blanked lights back up by itself ("press power, screen goes black, then
+# lights up again").  Measured on the device; with bl_power pinned to 0 the
+# blank produces NO fw reset and NO relight.
+#
+# What it does
+# ------------
+# While the panel is DPMS-off, keep /sys/class/backlight/*/bl_power at 0 so the
+# backlight rail (shared with the touch controller) never droops.  The LEDs are
+# already off (brightness 0), so nothing is visible; the only cost is the
+# backlight IC's quiescent current while the screen is off.
+#
+# It only ever *clears* bl_power while dpms reads "Off": the screen-on path
+# (brightness restore) is untouched, and if the node already reads 0 there is
+# nothing to do.  Stop/disable the unit to get the old behaviour back.
+#
+# Runs as root (the bl_power node is root-writable); no other privileges needed.
+# ---------------------------------------------------------------------------
+import glob
+import os
+import sys
+import time
+
+IDLE_POLL = 0.05          # steady state: 20 Hz, ~0.05 % of one core
+TIGHT_POLL = 0.005        # for 0.5 s after we had to clear bl_power
+
+
+def read(path):
+    try:
+        with open(path) as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def panel_off():
+    for node in ["/sys/class/drm/card0/card0-DSI-1/dpms"] + \
+            sorted(glob.glob("/sys/class/drm/card*-DSI-1/dpms")):
+        if (read(node) or "").lower() == "off":
+            return True
+    return False
+
+
+def main():
+    nodes = sorted(glob.glob("/sys/class/backlight/*/bl_power"))
+    if not nodes:
+        sys.stderr.write("sheng-backlight-hold: no backlight bl_power node\n")
+        return 1
+    sys.stderr.write("sheng-backlight-hold: watching %s\n" % ", ".join(nodes))
+    held = 0
+    tight_until = 0.0
+    while True:
+        now = time.time()
+        # NOTE: deliberately NOT gated on dpms.  The panel can come back before we
+        # ever sample dpms=="Off" (that is exactly the bug), so the only reliable
+        # trigger is "the kernel just wrote bl_power".
+        for node in nodes:
+            val = read(node)
+            if val is not None and val != "0":
+                try:
+                    with open(node, "w") as fh:
+                        fh.write("0")
+                    held += 1
+                    tight_until = now + 0.5
+                except OSError:
+                    pass
+        time.sleep(TIGHT_POLL if now < tight_until else IDLE_POLL)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        pass

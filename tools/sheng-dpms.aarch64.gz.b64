@@ -1,0 +1,5 @@
+DEPRECATED — 不要解码这个文件。
+`sheng-dpms` 不再以预编译二进制形式入库：构建脚本（6g-3）会用
+    chroot "$ROOTDIR" gcc -O2 -o /usr/local/bin/sheng-dpms /usr/local/share/sheng/sheng-dpms.c
+在目标 rootfs 内编译 `docs/sheng-dpms.c`（镜像自带 gcc，真机已验证）；
+编译失败时回退安装一个调用 `kscreen-doctor` 的降级脚本并打印 WARN。

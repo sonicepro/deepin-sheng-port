@@ -354,6 +354,46 @@ applied = clamp(curve(lux) + bias, 1, 100)
 - ⚠️ **与自动转屏互斥**：`set_rotation`（`com.kylin.statusmanager.interface`）会做一次**输出重配置**，`kylin-wlcom` 会把它当成"活动"而把刚熄的屏**又点亮**（手持、非平放时才会转屏，故只在按电源键熄屏时撞见）。修法：`sheng-autorotate` 在**面板已熄**时**跳过转屏**，屏亮后若朝向变了再补转（见 `system_files_openkylin/usr/local/bin/sheng-autorotate`）。
   - 判据用**两个**：状态文件 `/run/user/<uid>/sheng-panel-off`（`sheng-screen-toggle` 在 `close-activation-enabled=false` 分支建的那个）**或**真实 DPMS 状态（`/sys/class/drm/*-DSI-1/dpms == "off"` 或 `/sys/class/backlight/*/bl_power != 0`，与 `sheng-fp-unlock-wake` 同一套读法）。
   - ⚠️ **回归教训（2026-10 复现）**：只查状态文件**不够**。当「唤醒屏幕时需要密码」(`org.ukui.screensaver close-activation-enabled`，**息屏指纹解锁功能正需要它**) 为真时，`sheng-screen-toggle` 走 `ukui-screensaver-command --lock` 分支、**不再写状态文件** → 只查文件的旧守卫失效 → 转屏又把屏点亮（症状回归，实测 `kscreen-doctor -d off` 后 `set_rotation` 立刻把 `dpms` 从 Off 翻回 On）。DPMS 判据对**所有**熄屏路径都成立、且熄屏时由合成器置位、亮屏时自动清位，不依赖状态文件。注意 `org.ukui.ScreenSaver.GetBlankState` **不**可作判据（它不反映 `kscreen-doctor` 的 DPMS）。
+  - ⚠️ **第二个回归（2026-10-20 真机抓到，已修）**：上面两个判据都是**"此刻面板黑不黑"**，而 `kscreen-doctor -d off` 是**异步**的（0.6–1.2 s 才落地）—— 在「按了电源键、面板还亮着」的这一秒里守卫是放行的，一次转屏请求就能把输出重配置提交到关屏**之后**，面板立刻又亮。真机证据：15:39:37.781 电源键 → 37.868 `set_rotation(left)` → 38.065 `bl_power=4` → 38.611 `dpms=Off` → **38.642 `dpms=On`（31 ms 后）**，且全程 `GetLockState=true`（没有人解锁）——即**不是指纹**。修法（两端配合）：
+    - `sheng-screen-toggle` 在 **lock 之前**写 `/run/user/<uid>/sheng-blanking`（"关屏进行中"），确认 `dpms` 真的 `Off` 后删除；并加了**关屏后自校验**：等面板真变 `Off`，若在 0.7 s 内又被点亮（在途的转屏重配置），补一次 `-d off`（只补一次，不会跟"用户又按了一下"抢）。**不会**在用户 0.7 s 之后再唤醒时抢屏。
+    - `sheng-autorotate` 守卫增加 `sheng-blanking`（带 **5 s 过期**，防止脚本被 kill 后永久禁止转屏）；即"关屏进行中 + 面板已黑"两个时刻都转不了屏。
+    - 验收（真机）：原竞态配方（`set_rotation` 后 50 ms 跑 `sheng-screen-toggle`）连跑 5 次全部保持 `Off`；强制在 `dpms=Off` 后立即 `kscreen-doctor -d on` 模拟在途重配置，0.9 s 内自动回黑。详见 `息屏立即亮屏_根因分析.md`。
+  - ⚠️ **第三个根因（2026-10-20 真机，已修）——触摸屏固件复位产生的伪输入**：转屏修好后仍偶发"按一下、黑一下又亮"。抓到的链路是
+    `kscreen-doctor -d off` → wlcom DPMS off（走 FB blank）→ 内核把背光断电（`bl_power=4`）→ **触摸主控固件复位**
+    （`[NVT-ts-spi] Recover for fw reset, FD`，每次熄屏都有）→ `xiaomi-sheng-thp` 先 `released active inputs`、
+    重新拿到控制器后吐出一串**裸 `ABS_MT_TRACKING_ID`（伪触摸）** → `kylin-wlcom` 把输入当"活动"→ **把刚熄的面板点亮**。
+    决定性对照：root 在熄屏期间把 `bl_power` 钉回 `0`（不让背光断电）→ **没有固件复位、也不会亮**。
+    修法（`sheng-screen-toggle` 第三版）：熄屏后持续盯 **6 s**，面板每次自己回来就补一次 `-d off`（最多 3 次）；
+    **忽略裸 `ABS_MT_TRACKING_ID`**、`BTN_TOUCH` 只在熄屏 3.5 s 后才算用户操作；**电源键按下/会话解锁立刻收手**；
+    全程写 `~/.log/sheng-screen-toggle.log`（dpms + bl_power + 判定原因）。真机验收：+0.3/2.0/3.0 s 被点亮都能在 ~1 s 内回黑，
+    注入电源键时 `USER pressed the power key -> stop` 不抢屏。
+    > 残留：伪输入点亮后到被按回去之间有 ~0.6–1.2 s 可见闪。要"零闪烁"只能掐源头（内核侧）：
+    > 背光驱动忽略 `FB_BLANK_POWERDOWN`、或触摸驱动在 `Recover for fw reset` 后抑制一次事件上报。
+    - **零闪烁补丁（2026-10-20 晚，已装机）**：`sheng-screen-toggle` 熄屏时**先把 3 个 NVT 触摸节点 `EVIOCGRAB` 抓住 6 s，再发 `kscreen-doctor -d off`**
+      —— 顺序很关键：伪触摸事件在背光断电后 ~0.2 s 就产生，抓晚了就等于没抓（第一版就是这样，日志里 16:23:20 那次亮了 3.8 s）。
+      抓之前查 `EVIOCGKEY/BTN_TOUCH`，**有手指按着就不抓**；电源键 / 解锁 / 6 s 到点 / 脚本退出都会立刻释放。
+      守卫判据也修正：只有"**先看到 `dpms=Off`、之后又变 On**"才算自己亮回来（拿 `bl_power=4` 当判据会把每个正常熄屏误判成复亮，白补一次 `-d off`）。
+      实测连续 4 次熄屏 4/4 保持黑屏、`Retries=0`。
+    - ❌ **已否决**：`sheng-backlight-hold`（root 守护进程把 `bl_power` 钉在 0）。A/B 实测：停掉 4 次熄屏复位 2 次、开着 4 次复位 1 次；
+      手动 `echo 4 > bl_power` 根本不触发复位 —— 复位来自熄屏/触摸挂起路径，不是背光电源。设备上已卸载，构建步骤 6g-2 已改为不安装。
+    - ✅ **构建已固化（步骤 6g-3）**：rootfs 生成时
+      ① 在 rootfs 内用 `chroot "$ROOTDIR" gcc -O2 -o /usr/local/bin/sheng-dpms ...` 编译 `docs/sheng-dpms.c`
+      （镜像自带 gcc；编译失败则装一个 `exec kscreen-doctor -d "$1"` 的降级包装并打印 WARN —— 功能仍可用，只是会闪）；
+      ② 安装 `sheng-panel-dark` + `sheng-panel-dark.service` 并建 `multi-user.target.wants` 软链（enable）；
+      ③ 兜底 `chmod 755` 四个脚本（overlay 的 `cp -a` 会保留 git 里的 644）；
+      ④ 安装后逐个校验 `sheng-screen-toggle / sheng-panel-dark / sheng-dpms / sheng-autorotate` 可执行、unit 已 enable，缺任何一环都打印 `ERROR:`。
+    - ⚠️ **已知取舍（用户选择：保持立即断电）**：面板一断电，触摸主控就复位，`xiaomi-sheng-thp` 需要重新拿参考帧
+      （日志 `THP controller epoch changed → touch reference ready`，实测 **0.55–1.2 s**），这段时间内核零触摸事件。
+      实测对照：只改 `brightness`（0↔max）**不**触发 THP 重新同步；改 `bl_power` 或 DPMS 才触发。
+      所以"点亮即时可触摸"与"熄屏省电"只能二选一；要即时可触摸就得熄屏只关背光（面板/合成器继续供电）。
+    - 🔑 **锁屏页面按电源键不熄屏**（2026-10-20 补）：`ukui-settings-daemon` 的 media-keys 在**会话已锁**时会
+      故意忽略电源键（`getScreenLockState`），所以点亮到锁屏后按电源键没有任何反应 —— 这是原设计的缺口。
+      新增**用户级守护 `sheng-pwrkey-locked`**（`etc/systemd/user/sheng-pwrkey-locked.service`）只补这一格：
+      仅当 **"会话已锁 + 按键前 `dpms` 是 On"** 时才调 `sheng-screen-toggle` 关屏；
+      未锁屏（media-keys 自己会处理）或按键前面板是黑的（那是唤醒）一律不动，因此不会与 media-keys 抢键。
+      它只**读** `/dev/input/event*`（不做 `EVIOCGRAB`，避免再次弄坏触摸），并每 2 s 重扫一次电源键节点（热插拔）。
+      构建步骤 6g-3 安装它并在用户目录建 `default.target.wants` / `graphical-session.target.wants` 软链（构建期无法 `systemctl --user enable`）。
+      真机验证：锁屏 + 面板亮 + 注入电源键 → 面板 0.5 s 内变黑；面板已黑时再按 → 守护不动（交给合成器唤醒）。
 - **（顺带）"到点自动关屏"也要锁屏**：`ukui-powermanagement` 的 IdleWatcher 在到点关屏时本应执行 `ukui-screensaver-command -b idle`（锁屏），但它写成 `QProcess process; process.start("ukui-screensaver-command -b idle")` —— Qt 的 `QProcess::start(program)` **不按空格切分**（与 `system()` 不同），于是去执行一个**名字含空格**的"可执行文件"→ `FailedToStart` → **到点关屏从不锁屏**（只有电源键那条会锁）。构建步骤 6g 的 PART 3 把该程序串（`ukui-powermanagement` 内，唯一一处）改成无空格路径 `/usr/local/bin/sheng-idle-lock`；该包装脚本在 `close-activation-enabled` 为真时执行 `ukui-screensaver-command --lock`（**立即锁**；`-b idle` 是"延时锁屏"，刚熄灭马上点亮会免密）。落地文件 `system_files_openkylin/usr/local/bin/sheng-idle-lock`。⚠️ 打此补丁后需重启 `ukui-powermanagement`（会话 autostart；运行中改会 `ETXTBSY`，需先停掉、或改副本再 `mv`）。源码等价补丁见 `docs/patches/ukui-power-manager-idle-lock-screensaver.patch`。
 - 验证（实机）：下拉出现「关闭显示器」；选中后 `gsettings get … button-power` = `blank`、framework 属性 = `blank`；
   触发媒体键的 `POWER_OFF_KEY`（`busctl --user call org.ukui.SettingsDaemon /org/ukui/SettingsDaemon/MediaKeys
@@ -366,13 +406,16 @@ applied = clamp(curve(lux) + bias, 1, 100)
 - **内核侧**：只需 `fpc1553` 驱动 + `/dev/tee0`；真正干活的是签名 TA `fpcsheng`（配 QTEE 5.2 / `qcomtee`）。
 - **用户态栈**：上游 `ianchb/xiaomi-sheng-fingerprint`（纯用户态）—— `qteesupplicant`（MinkIPC/Mink 运行时）+ `libfpc1553-qtee.so`（FPC 协议后端）+ 一颗**含 fpc1553 驱动的私有 libfprint** + qtee-listeners + systemd 单元 + udev 规则。构建从 GitHub release 取 `xiaomi-sheng-fingerprint_0.1.4_arm64.deb`，用 `dpkg-deb --fsys-tarfile` 解开塞入（**不装 fprintd** —— Kylin 原生路径用不上）。
 - **Kylin 驱动接线**：Kylin `biometric-auth` 的多设备驱动（`goodixmoc.so` 等）其实是同一个 demo 模板，按**烤在 .so 里的驱动名**过滤 libfprint 设备。做法：`cp goodixmoc.so fpc1553.so` 并把偏移 `0x8430` 的 `goodixmoc` 改成 `fpc1553`；`biometric-drivers.conf` 追加 `[fpc1553]`；服务 drop-in `FP_FPC1553=1` + `LD_LIBRARY_PATH=/usr/lib/xiaomi-sheng-fingerprint`（让驱动用**兄弟目录那颗含 fpc1553 的私有 libfprint**）。
-- **自研补丁**（预编译二进制在 `fingerprint_payload/`，构建时覆盖；第 2 条可用 `tools/sheng-fp-thermal-off.sh` 复现/重打）：
+- **自研补丁**（预编译二进制在 `fingerprint_payload/`，构建时覆盖；第 2 条可用 `tools/sheng-fp-thermal-off.sh` 复现/重打；第 4 条由构建现场生成 `fpc1553.so` 后调 `tools/sheng-fp-clean-fix.sh` 就地打）：
   1. `libfprint-2.so.2.0.0` —— 改 fpc1553 驱动 `wait_for_finger_lift`：验证/识别**匹配到即上报**（不再等手指抬起）但**保留芯片 deep-sleep** → **按住即解锁**（原版必须松手才结算）。
   2. `libfprint-2.so.2.0.0`（同一颗 so，另有 **2 字节**补丁）—— 关掉 libfprint 的**温度模型**（等价源码 `dev_class->temp_hot_seconds = -1`；上游 libfprint 里所有 match-on-chip 驱动 goodixmoc/fpcmoc/elanmoc/synaptics/realtek/focaltech **都显式关它**，本移植漏了 → 落回默认 **180 秒**）。**不关的后果（真机实测）**：息屏锁屏后，锁屏对话框在面板全黑时**每 30 秒重挂一次 Identify、永不停止**（`irq after reset` 每轮一次硬件复位）；累计 180 秒即判 HOT → 驱动返回 `FP_DEVICE_ERROR_TOO_HOT` → 框架报 `Device disabled to prevent overheating.` → 此后每次识别**瞬时失败**，而锁屏对话框把瞬时错误当成连续失败**并立即重试** → **几秒内烧完 `MaxFailedTimes=5`**，用户点亮屏幕即见「指纹失败，5 次机会全用完」。本驱动的空闲等待是 `poll()` + `fingerdown_wait` 的 **IRQ 事件**（不是忙轮询/连续拍照），所以这个估算模型对它过度保守，关掉是安全的。
   3. `fpc1553.ko.zst` —— 去掉内核模块里**无条件**的 `irq_set_irq_wake`（指纹 IRQ 不再是唤醒源）→ **点休眠不再 ~1.8 秒自唤醒**。
+  4. `fpc1553.so`（Kylin 驱动垫片，构建改名后就地打）—— 修**删除指纹**的两处缺陷（详见 `tools/sheng-fp-clean-fix.sh` 顶部注释，真机复现+验收）：
+     a. `community_ops_clean()` 删 Kylin 库行之后才调 `fp_device_delete_print()`，**却全程没有 `fp_device_open()`** → libfprint 直接回 `FP_DEVICE_ERROR_NOT_OPEN`（`The device needs to be opened first!`）→ **芯片/TA 模板与驱动 index 条目都删不掉**，而框架把这次清理报成 `Clean Result: Success`（错误被吞）。残留只增不减，占满驱动写死的 `FPC1553_MAX_TEMPLATES=5` 后**录入直接失败**（`On device storage space is full.`），且此时 Kylin 侧已无对象可删 —— 只能离线重置。修法：`clean` 开头补「没开设备就先开」（复用 `community_ops_open` 的同步包装），失败则走既有「清理失败」出口，**Kylin 行不动、不产生残留**。
+     b. `bio_sto_get_feature_info()` 的返回值**没判空**就解引用（`ldr x20,[x1,#32]`）→ 库为空/索引非法（例如 `clean -i -1`）时 NULL 解引用，把 `biometric-authenticationd` 打成 **SIGSEGV**（真机 coredump 已复现：pid 55929 / 69306 / 69649）。修法：把该函数里唯一那条 `bio_print_debug` 调用的 3 个槽位复用为 `cbz x0,<clean failed>` + `ldr x20,[x0,#32]`（仅损失一行调试日志）。
 
-> ⚠️ **可维护性**：升级**内核**要重编 `fpc1553.ko`（vermagic 须精确匹配注入内核）；升级 `xiaomi-sheng-fingerprint` **包**会覆盖私有 `libfprint`。
-> ⚠️ **别删单个指纹模板**：`biometric-auth-client clean -i <单个>` 会让 Kylin 库与 TA 库失步 → 之后验证一直失败且**还原文件也救不回**。要改就"清空全部 + 重录一个"（`clean -i -1`）。
+> ⚠️ **可维护性**：升级**内核**要重编 `fpc1553.ko`（vermagic 须精确匹配注入内核）；升级 `xiaomi-sheng-fingerprint` **包**会覆盖私有 `libfprint`；升级 `biometric-driver-community-multidevice` 会重生成 `fpc1553.so`（构建第 3 步会自动重打补丁）。
+> ✅ **删除指纹现在是真的删干净**（补丁 4 生效后，真机验收：删除一条 → 驱动 `index` 条目数归零、TA `user.db` 由 772 KB 缩到 383 KB、Kylin 列表为空，日志不再出现 `The device needs to be opened first!`）。**打补丁之前**这一步是坏的：Kylin 列表会变空，但芯片里还留着 —— 详见下一节。
 > 💡 **速度**：比对耗时**正比模板数** —— 只保留 **1 个**（~1s；2 个约 3s）。设备 ID 用 `biometric-auth-client get-device-list` 查。
 
 **息屏指纹的完整行为（手机式：息屏时指纹一碰 → 解锁并亮屏）**
@@ -382,6 +425,21 @@ applied = clamp(curve(lux) + bias, 1, 100)
 - 补法：用户级守护进程 **`sheng-fp-unlock-wake`**（构建步骤 **6a-9**，开关 `FP_UNLOCK_WAKE_ENV`）。它监听会话总线 `org.ukui.ScreenSaver` 的 **`unlock` 信号**（并用 `GetLockState` 每秒轮询兜底），一旦发现「会话已解锁 **且** 内屏黑着」（`dpms==off` 或 `bl_power!=0`，两个指标互为冗余）就 `kscreen-doctor -d on`；**指纹不匹配时不动作**，保持黑屏（与手机一致）。日志在 `~/.log/sheng-fp-unlock-wake.log`。
 - 实机验证：息屏后碰手指 → 屏幕自动亮起进桌面，守护进程日志 `panel is OFF and session unlocked (unlock signal) -> turning panel on`（信号路径生效，非轮询兜底）。
 - ⚠ 该守护进程**只负责点亮**；"匹配→解锁"是锁屏对话框自己的事。
+
+**删除指纹 / 录入 / 离线重置（真机踩过的坑，全部有复现记录）**
+
+- **存储分三份，删必须三份都动**：Kylin 库 `/var/lib/biometric-auth/biometric.db`（`EIGEN_INFO` 行）、驱动 `index`/`index.bak`（fid↔user 映射，也就是 `FPC1553_MAX_TEMPLATES=5` 计数的来源）、TA 侧 `/var/lib/fpc1553/<gid>/{user.db,user_backup.db}`（真正的模板，由 TA 包裹）。补丁 4 之前，删除只动得了第一份。
+- **`identity`/`identity.bak` 是 Gatekeeper 身份（`user_id`+`secret`+`password_handle`），绑定在 `user.db` 上**。驱动逻辑是：能加载且 `user_id` 匹配 → 只刷新、**不重建**，然后拿旧句柄去 `Gatekeeper verify`。所以**离线重置三件套必须一起清**（`index*` + `user.db*` + `identity*`）：只删 `user.db` 而留 `identity` → 之后每次录入都 `FPC enrollment authorization failed at Gatekeeper verify: -5`（-5 = -EIO），**且永不自愈**（实测踩过）。移走 `identity*` 后驱动会走 `ENOENT` 分支：生成新身份 + `Gatekeeper enroll` → 授权立即通过。
+- **录入**：控制中心「添加指纹」会先弹 **polkit 授权框**（`ukui-polkit` 用的是 `/etc/pam.d/common-auth`，里面 `pam_biometric.so` 在前）——所以**库里没模板时它会先试指纹、失败后才回落密码**，这段时间控制中心看起来像「无响应」（合成器判超时）。CLI 直接跑会被 polkit 挡（`No permission to perform this operation`）；**以 root 跑则放行**，无人值守时可用 `systemd-run --unit=fp-enroll --collect biometric-auth-client enroll -u <user> -d <drvid> -n <name>`，然后让用户按压传感器。
+- **录入时手要跟上**：等手指期间框架会判空闲并取消本轮（日志 `Idle cancelling on ongoing operation!` → `FPC enrollment failed at capture image: -125`，-125 = `ECANCELED`）。`FPC1553_ENROLL_STAGES = 37`，即约 37 个样本，中途别停太久。
+- **TA（安全世界）会话可能被"中断的录入"挂死**：表现是 `open` 或 `Gatekeeper enroll` 阶段永久卡住，重启 `biometric-authentication` / `qteesupplicant` / `biorestart`（它只是 restart 服务）**都无效**，只有**重启设备**能复位（实测如此）。所以调试时**不要用 `timeout` 硬中断 enroll**。
+- **离线重置步骤**（root；适合"Kylin 侧已空、芯片里还有残留"或上面那种 -5 卡死）：
+  1. `systemctl stop biometric-authentication`
+  2. 先备份：`tar czf /root/fp-backup-$(date +%Y%m%d-%H%M%S).tar.gz /var/lib/fpc1553 /var/lib/biometric-auth`
+  3. 移走 `index`、`index.bak`、`user.db`、`user_backup.db`、`identity`、`identity.bak`（`/var/lib/fpc1553/<gid>/`；`<gid>` 可用 `find /var/lib/fpc1553 -maxdepth 1 -type d` 找）
+  4. 如需连 Kylin 侧一起清：`biometric-auth-client clean -u <user> -d <drvid> -i -1`（补丁 4 后不再崩；库空时会优雅报「清理特征失败」）
+  5. `systemctl start biometric-authentication` → 重新录入
+  6. 复核：`strings /var/lib/fpc1553/index`（条目数）、`stat -c %s /var/lib/fpc1553/<gid>/user.db`（变小=TA 侧真删了）、`biometric-auth-client get-feature-list -u <user> -d <drvid>`
 
 **顺带修掉的一个系统问题**：镜像里的 `/dev/null` 可能是 `0755`（应为 `0666`，真机上实测如此）→ 普通用户写 `/dev/null` 直接失败，`cmd >/dev/null 2>&1` 这类重定向会让**整条命令被静默跳过**（本仓库多个 `sheng-*` 脚本都依赖该写法，例如 `sheng-screen-toggle` 里的关屏调用）。构建步骤 **6a-10** 把它纠正为 `0666`。
 
@@ -410,15 +468,71 @@ applied = clamp(curve(lux) + bias, 1, 100)
   `kylin-ai-runtime` 等）dpkg 状态为 `install ok config-files`（已卸载只剩配置），`/tmp/.kylin-ai-business-unix`
   不存在 → 属 `REMOVE_AI=1` 建的，"无 AI + 掩码"即正确状态。
 
-### openKylin 3.0：文件管理器手指点不开文件夹（可滚动目录）—— 修 ukui 触摸手势
+### openKylin 3.0：ukui 触摸手势 —— 文件管理器手指点不开文件夹 + 设置里切主题崩溃（换定制插件）
 
-构建步骤 **6a-7（开关 `GESTURE_SCROLL_FIX_ENV`，默认开）**，打库 `tools/sheng-gesture-scroll-fix.sh`。
+构建步骤 **6a-7（开关 `GESTURE_SCROLL_FIX_ENV`，默认开）**：装**定制** `libqt5-gesture-extensions`（`tools/sheng-gesture-extensions.so.1.0.0`；源码 `tools/qt5-gesture-extensions-src.tar.gz` + 编译脚本 `tools/build-gesture-extensions.sh`），由 `tools/sheng-gesture-scroll-fix.sh` 装进 rootfs。
 
 - **症状**：文件管理器里**鼠标**双击能打开文件夹，但**手指**在**条目多、需要滚动的目录**里怎么点都打不开；放得下、不滚动的目录正常（条目越少越容易开）。**平板模式**下能开（它会把窗口自动全屏 → 一行放得下更多、不滚动）。
 - **根因**：ukui 的手势插件 **`libqt5-gesture-extensions`**（由 ukui Qt 样式对每个 `QAbstractScrollArea` 自动 `registerWidget`）对滚动区 viewport 调 `QScroller::grabGesture(viewport, QScroller::TouchGesture)`；而 `grabGesture(TouchGesture)` 会顺带 `viewport->setAttribute(Qt::WA_AcceptTouchEvents)` —— **部件一旦接收触摸事件，Qt 就不再把它合成鼠标事件**。peony 靠**鼠标双击**打开 → 可滚动目录里"没有鼠标事件"→ 手指点不开。（放得下不滚动的目录 QScroller 不介入，仍走 Qt 合成 → 正常；鼠标不受影响。）该插件设的 `QScrollerProperties`（`MaximumClickThroughVelocity=0`）**无关**（实测改它无效）。
-- **修法**：把手势类型 **`TouchGesture`(0) → `LeftMouseButtonGesture`(1)**。于是不再设 `WA_AcceptTouchEvents` → 触摸重新被合成为鼠标（**双击成立、能打开**），而 QScroller 改为抓"鼠标拖拽 flick" → **一指拖动仍能滚动**。**两全**。
-- **实现**：就地打 `.so` 字节补丁（无需源码重编）。`SlideGesture::registerWidget` 里唯一的 8 字节序列 `mov w1,#0 ; mov x20,x0`（`01 00 80 52 f4 03 00 aa`）→ `mov w1,#1 ; …`（`21 00 80 52 f4 03 00 aa`）；按**字节模式**定位（不硬编码偏移）、幂等。等价源码：`qt5-gesture-extensions/gesture-extensions/slide-gesture.cpp` 的 `registerWidget()` 用 `QScroller::LeftMouseButtonGesture`。
+- **同一插件还有第 ② 个问题：设置→个性化→主题 切主题崩溃/卡死**。openKylin 自带 4.0.1.0 的 `registerWidget` **立即** `grabGesture(viewport, TouchGesture)`，而 `unregisterWidget` 又对**错误对象**(widget 而非 viewport) `ungrabGesture` → recognizer 只增不减。切主题触发全局 repolish → 反复 register/unregister → Qt 5.15 `QGestureManager` 遍历 recognizer QMap 时被并发删改、链表损坏 → 触摸事件 `filterEvent` 里 `QMapNodeBase::nextNode()` 死循环(88% CPU)，或 recognizer 悬垂 → use-after-free SIGSEGV（全桌面 Qt 进程连锁崩）。字节补丁两头堵不住：真注销→死循环，no-op→泄漏崩。
+- **修法（换实现，不打字节补丁）**：用上游 `openkylin/qt5-gesture-extensions` **4.0.0.0** 源码重编 —— `registerWidget` 只 `installEventFilter`（**不**注册手势），`QScroller::grabGesture` 在 `eventFilter` 里**用户真正拖动时才惰性调用**（`LeftMouseButtonGesture`）。→ 切主题的 repolish 只挂/摘 event filter，**完全不碰** Qt 手势表（不死循环、不崩），拖动照常一指滚动、文件管理器双击正常。**实机已验证（切主题不崩 + 滚动正常）**。
+- **编译环境坑**（aarch64 openKylin 3.0 / Qt 5.15.10）：`apt-get install qtbase5-dev` 因 `libxdmcp-dev` 要旧版 `libxdmcp6=1.1.3-ok1`（系统是 1.1.5-ok1）装不上 → 用 `apt-get download qtbase5-dev qtbase5-dev-tools qt5-qmake qt5-qmake-bin` + `dpkg-deb -x <deb> /` 手动落头文件/qmake/moc + `ln -sf libGL.so.1 …/libGL.so` 补 `-lGL`，再 `qmake`+`make`（见 `tools/build-gesture-extensions.sh`）。
+- **边界**：「设置首页点选后选中背景不消失」**不是**本插件引起（对照实验：手势全禁用时照样卡）→ 属 ukui 设置程序/样式自身问题，与本修复无关。
 - ⚠️ 排查备忘：`QT_DBL_TAP_DIST`/`QT_DBL_CLICK_DIST`（=30，由 `libqt5-gesture-extensions1` 装的 `/etc/X11/Xsession.d/101qt-dist-threshold`）与"双击间隔(`org.ukui.peripherals-mouse double-click`)"**都不是**原因；`qt5-styles-ukui` 里的 `GestureHelper` 是**死代码**（`new` 被注释），也不是。
+- **自愈守护（防"清理/升级/误操作"把修复弄丢）**：修复落在**包文件** `libqt5-gesture-extensions.so.1.0.0` 与 **soname 软链** `.so.1` 上，二者都可能被覆盖/改写 —— 实测 `apt` 升级/重装 `libqt5-gesture-extensions1` 会把 `.so.1.0.0` 覆盖回原版；**软件商店卸载 / 误操作**会把 `.so.1` 重指到备份 `.eager.orig` → 定制版被**旁路**（`.so.1.0.0` 仍是定制版却没被加载）→ 切主题又崩。
+  - **构建期固化**：`tools/sheng-gesture-scroll-fix.sh`（**幂等**：从安全副本把定制 `.so` 拷回 `libqt5-gesture-extensions.so.1.0.0` **且** 把 `.so.1` 指回它）；构建脚本 `install_gesture_scroll_fix()` 把 `.so` 落 `/usr/local/share/sheng/`、脚本落 `/usr/local/sbin/`、装 service + apt 钩子。
+  - **实机手动安装同款**（仓库 `system_files_openkylin/…` 里有 unit/hook）：
+    ```bash
+    install -Dm644 tools/sheng-gesture-extensions.so.1.0.0 /usr/local/share/sheng/sheng-gesture-extensions.so.1.0.0
+    install -Dm755 tools/sheng-gesture-scroll-fix.sh /usr/local/sbin/sheng-gesture-scroll-fix.sh
+    install -Dm644 system_files_openkylin/etc/systemd/system/sheng-gesture-scroll-fix.service /etc/systemd/system/
+    install -Dm644 system_files_openkylin/etc/apt/apt.conf.d/99-sheng-gesture-scroll-fix /etc/apt/apt.conf.d/
+    bash /usr/local/sbin/sheng-gesture-scroll-fix.sh /
+    systemctl daemon-reload && systemctl enable --now sheng-gesture-scroll-fix.service
+    ```
+  - → 两条路径反复重跑：**① 开机 oneshot**（`Before=display-manager.service`，`ConditionPathExists` 指向**安全副本**，即便安装位置被删也能恢复）；**② apt `Post-Invoke` 钩子**。→ 被覆盖/指错/删掉都能**自动回血**（下次开机或任一次 apt 操作）。
+
+### openKylin 3.0：kmre 屏幕键盘只能输入中文（字母/数字/符号/删除无效）
+
+构建步骤 **6a-7b（开关 `KMRE_VKBD_FIX_ENV`，默认开）**，打补丁 `tools/sheng-kmre-vkbd-fix.py`（字节级，改 `/opt/system/bin/kylin-kmre-window`）。
+
+- **症状**：kmre 安卓输入框里，**物理键盘**全键都能输入，但**屏幕键盘**（kylin-virtual-keyboard）只能输入中文，字母/数字/符号/退格全部无效。
+- **根因**（gdb 逐跳实测）：屏幕键盘 = kylin-virtual-keyboard → fcitx5 的「DBus 虚拟键盘」后端 `ProcessKeyEvent` → 输入法引擎 → 经 **DBus/portal 前端**用 `ForwardKey` 信号转发给 kmre-window。该信号只有 `(keysym, 修饰键, isRelease)`，**不带键码**；fcitx5-qt 插件据此注入的 `QKeyEvent` **nativeScanCode=0**。kylin-kmre-window 的 `DisplayWidget::eventFilter` 用 `QKeyEvent::nativeScanCode()`（偏移 44）转键码 → 0 查表无果 → 键被丢。物理键 nativeScanCode=真实 XKB 键码所以正常；中文走 `commitString` 文本通道（不依赖键码）所以正常。
+- **修法**：在 `DisplayWidget::eventFilter` 读 nativeScanCode 那行（vaddr **0x4c3b84**，`ldr w24,[x19,#44]`）改成 `bl <trampoline>`；trampoline 里：nativeScanCode==0 时用 `XKeysymToKeycode(display, nativeVirtualKey=keysym)` 反查 **XKB 键码**（evdev+8，与物理键 nativeScanCode 同源），否则原样返回。kmre-window **已 import** `XOpenDisplay`/`XKeysymToKeycode`/`XCloseDisplay`（XTest 路径在用），无需引入新符号。
+- **实现**：`tools/sheng-kmre-vkbd-fix.py`（幂等）。找空闲区（`.text` 里一段 0x00 对齐填充）放 64 字节 trampoline；caller 字节 `78 2e 40 b9`（`ldr w24,[x19,#44]`）→ `bl`。QKeyEvent 布局：key@40、nativeScanCode@44、nativeVirtualKey(keysym)@48、nativeModifiers@52。
+- ⚠️ **两个踩过的坑**（补丁注释里也写了）：① 别把要跨 `bl` 用的值放 **x16/x17**——AArch64 PLT 存根会 clobber x16/x17，导致 `XCloseDisplay(垃圾指针)` segfault → kmre-window 闪退；跨调用用栈或 callee-saved（x19-x28）。② `ldr/str` 后/前索引 imm 编码易错（`ldr x0,[sp],#16` 是 `0xF84107E0` 不是 `0xF84007E0`）；这里全用 `stp/ldp` 对（16 字节、栈对齐）规避。
+- ⚠️ **失效条件**：kmre 包升级/重装会覆盖 `/opt/system/bin/kylin-kmre-window` 丢失补丁（二进制位于 kmre 包内，非 apt 可重建源码）。补丁脚本幂等，重跑即可；必要时可仿照手势修复加自愈守护（开机 oneshot + apt Post-Invoke）。
+
+### openKylin 3.0：kmre 安卓「点某些页面卡住 → 退回上一页」（WebView ashmem 崩溃）
+
+构建注入 **`ashmem_payload/ashmem_linux.ko`**（函数 `install_ashmem_module`，主序列步骤 5）+ `/etc/modules-load.d/ashmem.conf`；容器侧用 `kmre_image_files` 里的 `init.rc`。
+
+- **症状**：用 WebView 的 app（抖音内页、酷安帖子、网页）里点**某些页面**莫名其妙**卡住，然后退回上一页**。
+- **不是内存问题**：容器**没有任何内存限制**（cgroup `memory.max=max`、docker `Memory=0`，容器直接读宿主 `/proc/meminfo`，宿主 ~5GB 可用、`lmkd` 全程 0 击杀）。别往内存上查。
+- **真根因**：WebView **渲染进程崩**（`signal 5 (SIGTRAP)`），崩溃点 `base/memory/platform_shared_memory_region_android.cc:189` —— `LOG(ERROR) << "Ashmem region has a wrong protection mask ..."` → 外层 `Take()` 的 `CHECK` 失败 → Chromium `ImmediateCrash()`。即 **ashmem 共享内存区域的"只读/可写"掩码对不上** → 渲染进程秒死 → 页面重载/退回。
+- **为什么掩码会错**：sm8550 主线内核**没有 ashmem**（无 `/dev/ashmem`、config 无 `CONFIG_ASHMEM`）→ Android 退化成 `sys.use_memfd=true`，用 **memfd 模拟** ashmem。但本内核 memfd seal 行为异常（`memfd_create` 出来的 fd 已带 `F_SEAL_SEAL`；`F_ADD_SEALS(F_SEAL_FUTURE_WRITE)` → `EPERM`）→ **只读 ashmem 区域建不出来** → Chromium 严格自检过不去。
+- **与"32→64"无关**：渲染进程/`libwebviewchromium` 都是 arm64，容器 `abilist` 只有 `arm64-v8a`；ABI 错配会是 `dlopen`/`UnsatisfiedLinkError`，不是这个掩码自检。
+- **修法**：给内核补**真 ashmem**（`ashmem_linux.ko`，取自 openKylin `linux-source-7.0.0` 的 `drivers/staging/android/ashmem.c`）→ 造出 `/dev/ashmem`（容器 `ueventd.rc` 已有 `/dev/ashmem* 0666` 规则，节点自动生成）；再把容器 **`sys.use_memfd=false`** 切回真 ashmem（取消镜像 `init.rc` 里 `setprop sys.use_memfd false` 的注释——它在 `/data/local.prop` 之后、zygote 之前执行 → 覆盖 kmre 写的 `true`，zygote 继承）。
+- **模块关键点**：`shmem_zero_setup()` **未导出**，树外模块加载不了 → `ashmem.c` 里用 `register_kprobe()` 在 init 时解析它的运行时地址、改函数指针调用（`CONFIG_KPROBES=y`，`register_kprobe` 是 `EXPORT_SYMBOL_GPL`）；另补 `MODULE_LICENSE("GPL")`。
+- ⚠️ **可维护性**：`.ko` 的 vermagic 必须**精确等于运行内核**（`7.2.6-sm8550-00102-gef2f794ee6f0`）；**升级内核要重编 `ashmem_linux.ko`**（`tools/sheng-ashmem-build.sh`，同 `fpc1553.ko` 的注意点）。
+
+### openKylin 3.0：kmre 安卓媒体 app「没有响应」→ 崩溃循环（MediaCodecList 拿不到 OMX 列表）
+
+**症状**：kmre 里点哔哩哔哩，先是「没有响应」弹窗（`Input dispatching timed out ... Waited 5004ms for MotionEvent`）；只修掉第一层之后变成起来 ~20 秒必闪退、自动重启、再崩（native SIGSEGV，tombstone 全是同一个 app）。
+
+**底座事实（改不了）**：SM8550 的核不支持 AArch32 EL0 → 安卓里所有 ELF32 二进制 `exec format error`（内核 `CONFIG_COMPAT=y` 也没用）。于是 `/system/bin/mediaserver`（ELF32）永远起不来 → `service check media.player` / `media.codec` 恒为 not found，而这版 `MediaCodecList` 走「向 `media.player` 要编解码器列表」的老设计，服务不在就落到本地兜底 `getLocalInstance()`。
+
+**两层根因 + 修法**（两处都已进 `kmre_image_files.tar`，构建由 `patch_kmre_image()` 逐文件 `docker cp` 灌进容器镜像）：
+
+1. **死等**：`/vendor/etc/vintf/manifest.xml` 把 `android.hardware.media.omx@1.0::IOmxStore` 声明成 `<transport>hwbinder</transport>`（= lazy 服务），而唯一实现 `android.hardware.media.omx@1.0-service` 是 ELF32 → 永远注册不上 → hwservicemanager 每秒重试 `ctl.interface_start`（宿主 dmesg 上万条），客户端 `IOmxStore::getService()`（阻塞版）**永不返回** → `MediaCodecList` 主线程持锁卡死 → 输入 5 秒超时 ANR。
+   **修**：该 hal 改成 `<transport arch="64">passthrough</transport>`（保住 VINTF 兼容矩阵，但不再是「要 lazy 启动的服务」→ getService 立刻返回 null）。
+
+2. **判死整张表 → 空指针崩溃**：`MediaCodecList` 构造里 `mInitCheck = builder->buildMediaCodecList(writer)`，而 `OmxInfoBuilder` 拿不到 store 时 `ALOGE("Cannot find an IOmxStore service."); return NO_INIT;`（-19）→ `mInitCheck != OK` → `getLocalInstance()` **销毁列表并返回 null** → `libmedia_jni` 的 `getCodecList()` 抛完 Java 异常**没有 return**，继续拿 null 取 vtable（`libmedia_jni.so +0x5aec0` 的 `ldr x8,[x0]`，`x0=0`）→ SIGSEGV。
+   **修**：`/system/lib64/libstagefright.so` 文件偏移 `0x152564`，`53 02 80 12`（`mov w19,#-19`）→ `13 00 80 52`（`movz w19,#0`）→ 无 OMX 时该 builder 报 OK，表里只剩 C2 软件编解码器（`media.swcodec` 提供）。
+
+**验证**：`Cannot find an IOmxStore service.` 在 system_server / SystemUI 里从「每 5 秒一次」变成「每进程只 1 次」（= 表建成功并被缓存）；app logcat 出现 `MediaCodecsXmlParser` 解析和「HW encoder for video/avc is not available」这类**真实**列表结论；无新 tombstone、无 input dispatch timeout。
+
+**注意**：① 没有 64 位 mediaserver，`media.player` / `media.codec` 依旧缺失 → 走 **MediaPlayer/OMX 的播放路径仍然不可用**，能用的是 app 自带软解（bili 的 IJK 就是）；② 实机修补 / 重打 overlay tar 用 `tools/sheng-kmre-omx-media-fix.sh`（幂等；容器名或已解开的镜像目录都支持；容器 `/vendor` 只读，必须走 `docker cp`）。
 
 ### 只构建 boot 镜像（轻量，不重建 rootfs）
 
@@ -467,9 +581,9 @@ applied = clamp(curve(lux) + bias, 1, 100)
 | **openKylin3：系统更新失败**（装通用内核时报错） | openKylin 是 ostree 部署；`ostree` 包把 `/etc/kernel/{postinst,postrm}.d/zz-ostree-update` 当内核钩子，在**非 ostree**（摊平 ext4）系统上报 `system not ostree type` 并 **exit 1** → 通用内核 `linux-image-*-generic` 的 postinst 失败 → 整个更新失败。构建把该钩子改成 **no-op**（步骤 5g） |
 | **openKylin3：更新界面显示 `openKylin No section:'SYSTEM'`** | 镜像自带的 `/usr/lib/system-info/kylin-system-version.conf` 是 **0 字节** → `kylin-system-updater` 取 `[SYSTEM]` 段失败（`NoSectionError`）→ 界面把异常串当版本号打印。构建补 `[SYSTEM]` 段（步骤 5g） |
 | **openKylin3：每次更新都换通用内核**（~100MB initrd，对 sheng 无用） | 镜像带 `linux-generic`；对 sheng 无意义（引导的是 sheng mainline 内核）。构建 `apt-mark hold linux-generic linux-image-generic linux-headers-generic`（步骤 5g，best-effort） |
-| **openKylin3：重启后双击输入框打不开键盘**（偶发；且此前完全不可观测） | fcitx5 有 autostart 与 **D-Bus 按需激活**两条启动路径，`org.fcitx.Fcitx5` 总线名只能被一方抢到，输的一方退出（`Unable to request dbus name. Is there another fcitx already running?`）。原先只有 autostart 那条带 `LD_PRELOAD=sheng-osk-gate.so`，而登录时 `kylin-virtual-keyboard` 先来要名字、**常常是 D-Bus 激活赢** → fcitx5 裸启动 → 垫片没进 → 没人写 `sheng-osk-textactive` → 守护 `sheng-osk-tap.py` 把每次双击都正确识别后又 `skip (no text field focused)`。构建步骤 6a-8 现在让**两条路径都 exec 包装脚本 `fcitx5-sheng`**，并把守护 stderr 落到 `/tmp/osk-tap/tap.log`（`sheng-osk-tap-run`）。见「openKylin 3.0：屏幕键盘」→「启动顺序陷阱」 |
-| **openKylin3：屏幕键盘弹出偏慢**（每次弹出都重建视图）（**已试后撤销**） | `kylin-virtual-keyboard` 的 QML 视图按 gsettings `preload-view-enabled` 决定复用还是销毁，上游默认 **false** → 每次弹出都重建 `QQuickView` + 重载主题 + 编译着色器（源码 `virtualkeyboardview.cpp` 的 `initView()`/`destroyView()`）。真机实测 `show→可见` 0.43/0.53/0.51s（false）→ 0.34/0.36/0.32/0.31s（true，约快 38%）；剩余 ~300ms 是合成器上屏（DSI-1, scale 2.5），关动画无效。**曾装 `99-sheng-osk.gschema.override` 打开该键，但 true 会命中下一行的转屏缺陷，两者连锁问题多于收益 → 已撤销**，现在保持上游默认（慢一点但行为干净） |
-| **openKylin3：转屏后屏幕键盘尺寸不自适应**（「键盘收起时转屏、再打开」尺寸不对；「键盘开着时转屏」却正常）（**只诊断，未修**） | 几何是**实时**算的（`geometrymanager.cpp:54` → `expansionsgeometrymanager.cpp:24` → `screenwatcher.cpp:39` 直接读 `QScreen::geometry()`），转屏事件也**正常发出**（`screenwatcher.cpp:241`）。问题在**施加**环节被可见性闸门挡住：`virtualkeyboardmanager.cpp:274` 与 `virtualkeyboardview.cpp:102` 都有 `if (!isVisible()) return;`，而唯一无条件施加几何的 `virtualkeyboardview.cpp:196 view_->setGeometry(calculateInitialGeometry())` 在 `:150` 因 `preloadViewEnabled` **提前 return 而再不执行** → 窗口尺寸冻结在视图创建那一刻。**注意：该症状只在 `preload-view-enabled=true` 时出现**；上游默认 `false` 时每次弹出销毁+重建视图、重走 `:196`，所以「收起转屏再打开」是**自适应的**。曾用运行时守护 `sheng-osk-rotate`（转屏时重启键盘重建几何）让两者并存，但引出「键盘可见时被误杀/限流锁死/重建后不可用窗口」等问题，**已全部撤销**。真正的上游级修法是一行补丁：视图复用时若屏幕算出的尺寸与窗口现有尺寸不同则重设几何（只比尺寸以保留滑入动画）——未编进镜像（设备无 `qtbase5-dev`） |
+| **openKylin3：重启后单击输入框打不开键盘**（偶发；且此前完全不可观测） | fcitx5 有 autostart 与 **D-Bus 按需激活**两条启动路径，`org.fcitx.Fcitx5` 总线名只能被一方抢到，输的一方退出（`Unable to request dbus name. Is there another fcitx already running?`）。原先只有 autostart 那条带 `LD_PRELOAD=sheng-osk-gate.so`，而登录时 `kylin-virtual-keyboard` 先来要名字、**常常是 D-Bus 激活赢** → fcitx5 裸启动 → 垫片没进 → 没人写 `sheng-osk-textactive` → 守护 `sheng-osk-tap.py` 把每次单击都正确识别后又 `skip (no text field focused)`。构建步骤 6a-8 现在让**两条路径都 exec 包装脚本 `fcitx5-sheng`**，并把守护 stderr 落到 `/tmp/osk-tap/tap.log`（`sheng-osk-tap-run`）。见「openKylin 3.0：屏幕键盘」→「启动顺序陷阱」 |
+| **openKylin3：屏幕键盘弹出偏慢**（每次弹出都重建视图）（**已修：预加载 + 二进制补丁**） | `kylin-virtual-keyboard` 的 QML 视图按 gsettings `preload-view-enabled` 决定复用还是销毁，上游默认 **false** → 每次弹出都重建 `QQuickView` + 重载主题 + 编译着色器（源码 `virtualkeyboardview.cpp` 的 `initView()`/`destroyView()`）。真机实测 `show→可见` 0.43/0.53/0.51s（false）→ 0.34/0.36/0.32/0.31s（true，约快 38%）；剩余 ~300ms 是合成器上屏（DSI-1, scale 2.5），关动画无效。**已固化**：装 `99-sheng-osk.gschema.override` 打开该键，并用 `tools/sheng-kvk-rotation-fix.py` 二进制补丁修掉下一行的转屏缺陷（两者配合，快且转屏正确） |
+| **openKylin3：转屏后屏幕键盘尺寸不自适应**（「键盘收起时转屏、再打开」尺寸不对；「键盘开着时转屏」却正常）（**已修：二进制补丁**） | 几何是**实时**算的（`geometrymanager.cpp:54` → `expansionsgeometrymanager.cpp:24` → `screenwatcher.cpp:39` 直接读 `QScreen::geometry()`），转屏事件也**正常发出**（`screenwatcher.cpp:241`）。问题在**施加**环节被可见性闸门挡住：`virtualkeyboardmanager.cpp:274` 与 `virtualkeyboardview.cpp:102` 都有 `if (!isVisible()) return;`，而唯一无条件施加几何的 `virtualkeyboardview.cpp:196 view_->setGeometry(calculateInitialGeometry())` 在 `:150` 因 `preloadViewEnabled` **提前 return 而再不执行** → 窗口尺寸冻结在视图创建那一刻。**注意：该症状只在 `preload-view-enabled=true` 时出现**；上游默认 `false` 时每次弹出销毁+重建视图、重走 `:196`，所以「收起转屏再打开」是**自适应的**。曾用运行时守护 `sheng-osk-rotate`（转屏时重启键盘重建几何）让两者并存，但引出「键盘可见时被误杀/限流锁死/重建后不可用窗口」等问题，**已全部撤销**。**已修**：`tools/sheng-kvk-rotation-fix.py` 把 `virtualkeyboardmanager.cpp:274` 与 `virtualkeyboardview.cpp:102` 两处 `if (!isVisible()) return;` 闸门 NOP 掉 → 转屏时始终走 `updateGeometry()` 按实时 `QScreen::geometry()` 重算几何（`raiseInputAreaIfNecessary` 自带可见性闸门，不会误抬升）。上游级一行源码补丁仍在 `docs/patches/kylin-virtual-keyboard-preload-rotation.patch`（供上游/将来重编参考） |
 | **openKylin3：屏幕键盘 SIGSEGV 偶发崩溃**（上游 bug，未修） | `coredumpctl` 里有 20+ 次 `kylin-virtual-keyboard` SIGSEGV，栈顶是 `QWindow::screen()` 空指针（`← QTimer::timeout`），对应 `waylandworkspaceadjuster.cpp:57` 的 `surfaceWindow_->screen()`：`screenwatcher` 的旋转/几何变更定时器回调时 `QWindow` 已销毁。同文件 `:34`/`:54` 都有判空，唯独 `:57` 漏了。属上游 openKylin 问题（[issues](https://gitee.com/openkylin/kylin-virtual-keyboard/issues)），设备无 Qt5 dev 包无法本地编译验证 |
 | **刷完分区没撑满** | fstab 加 `x-systemd.growfs`（首启自动扩容） |
 | **要做单次解压**（GitHub zip + 7z 双层） | 直接输出 sparse `.img`，Release 走 `.img.gz` 分卷 |
@@ -485,6 +599,7 @@ applied = clamp(curve(lux) + bias, 1, 100)
 | **Electron/Chromium 应用点输入框不弹键盘** | onboard 自动弹出**只认 AT-SPI**；Chromium 系默认不建无障碍树 → VSCode、QQ、Chrome 等不弹（GTK/Qt 正常）。按应用强开 a11y：VSCode `"editor.accessibilitySupport":"on"`，其它 `--force-renderer-accessibility` |
 | **卸载应用时输密码的弹窗不能拖动**（X11 下 `dde-polkit-agent` 给 AuthDialog 设了 `Qt::BypassWindowManagerHint` → override-redirect，绕过窗口管理器 → 系统拖窗失效） | `tools/dde-polkit-movable/interposer.c`：编一个**只剥掉这一个 flag** 的 `LD_PRELOAD` 拦截器 → `system_files/etc/systemd/user/dde-polkit-agent.service.d/zz-movable.conf` 注入，构建时装到 `/usr/local/lib/dde-sheng-movable/libpolkitmove.so`。弹窗变回 WM 管理的可拖动窗口（不影响 Popup/ToolTip） |
 | **电量一直显示“充电中”**（实际在用电池）；**没插电源却仍用“使用电源”的息屏/待机时间** | 两症状同源：dde-daemon 的（系统总线）`OnBattery` 只认 `type=="mains"` 的 power_supply（`dde-api/powersupply.IsMains`），sheng 内核只暴露 `USB`/`Wireless` 线供（qcom-battmgr-usb/wls、ucsi-source-psy）→ 找不到 mains → `OnBattery` 恒 `false`。于是面板显示充电，且**会话侧** `dde-session-daemon`（`session/power1` 的 `PowerSavePlan`，决定 AC/电池两套息屏/待机延时）读到 false → 一直套用“使用电源”的延时。`tools/dde-power-ac/interposer.c`：`LD_PRELOAD` 把 `qcom-battmgr-usb` 报成 `mains`、其 `online` 取真实电池充电态 → `system_files/etc/systemd/system/dde-system-daemon.service.d/zz-power-ac.conf` 注入，构建装到 `/usr/local/lib/dde-sheng-power/`。会话侧读系统 `OnBattery`，无需另改 |
+| **openKylin3：kmre 里哔哩哔哩/媒体类 app「没有响应」→ 起来就闪退循环** | 两层同源（安卓媒体栈是 32 位、SM8550 跑不了 → `media.player`/`media.codec` 服务永远不注册）：① `manifest.xml` 把 `android.hardware.media.omx` 从 hwbinder 降级成 `arch="64">passthrough`（否则 `IOmxStore::getService()` 无限阻塞 → ANR）；② `libstagefright.so` 把 `OmxInfoBuilder::buildMediaCodecList` 缺 IOmxStore 时的 `mov w19,#-19` → `movz w19,#0`（否则整张编解码器表被判死 → `getLocalInstance()` 返回 null → `libmedia_jni` 空指针 SIGSEGV）。两处都在 `kmre_image_files.tar` 里；实机修补用 `tools/sheng-kmre-omx-media-fix.sh`。见「kmre 安卓媒体 app 无响应/闪退」 |
 | DNS/下载/挂载各种小坑 | chroot DNS、保留 URL 扩展名 + magic 嗅探、`mkdir` 挂载点、选最大 ext4、去掉 `--info=progress2` |
 
 ## 硬件支持现状
@@ -522,11 +637,11 @@ applied = clamp(curve(lux) + bias, 1, 100)
   lightdm，该文件无害。
 - **首次启动**：fstab 已带 `x-systemd.growfs`，开机**自动**把根撑满分区（无需手动）。根分区是 `PARTLABEL=linux`（如 `/dev/sda31`，**不是** `sda30`）；只有旧镜像才需手动 `sudo resize2fs <根设备>`。
 
-### openKylin 3.0：屏幕键盘「双击输入框弹出」（停用一聚焦就自动弹）
+### openKylin 3.0：屏幕键盘「单击输入框弹出」（停用一聚焦就自动弹）
 
 屏幕键盘是 **`kylin-virtual-keyboard`**（由 **fcitx5** 驱动）。它本来**只要文本输入框获得焦点就自动弹**
 （走 `fcitx::UserInterfaceManager::showVirtualKeyboard()`，受 `virtualKeyboardAutoShow` 默认 true 控制）
-——**界面打开自动聚焦、微信切好友**时都会弹（用户没点输入框）。改成：**只有双击、且当前有输入框聚焦时才弹**。
+——**界面打开自动聚焦、微信切好友**时都会弹（用户没点输入框）。改成：**只有单击、且当前有输入框聚焦时才弹**。
 
 **做法（构建步骤 6a-8，开关 `OSK_TAP_ENV`，默认开）**：
 
@@ -536,26 +651,27 @@ applied = clamp(curve(lux) + bias, 1, 100)
     `hideVirtualKeyboard`（文本框失焦）→`=0`。
   - （反汇编确认这两个调用都走 `@plt`，可被 preload 拦。）
 - **守护 `sheng-osk-tap.py`**（`/usr/local/bin/`，**以用户跑**）：只读触摸屏 `/dev/input/event3`
-  （`NVTCapacitiveTouchScreen`, MT-B，**不抢事件**）识别**双击**（两次干净单击，各 down..up ≤0.35s、位移 ≤260 单位；
-  两击间隔 ≤0.45s、距离 ≤350 单位）；双击时**仅当** `sheng-osk-textactive=1` 且键盘没显示 → 调
+  （`NVTCapacitiveTouchScreen`, MT-B，**不抢事件**）识别**单击**（down..up ≤0.35s、位移 ≤260 单位）；单击时**仅当** `sheng-osk-textactive=1` 且键盘没显示 → 调
   `org.fcitx.Fcitx5 /virtualkeyboard org.fcitx.Fcitx.VirtualKeyboard1 ShowVirtualKeyboard` 弹出。
 - **自启：`fcitx5` 有两条启动路径，两条都必须带垫片** ⚠️（见下面「启动顺序陷阱」）。
   现在两条都 `exec` 同一个包装脚本 `/usr/local/bin/fcitx5-sheng`（内含 `LD_PRELOAD`）：
   `/etc/xdg/autostart/fcitx5.desktop` 与 `/usr/share/dbus-1/services/org.fcitx.Fcitx5.service` 的
   `Exec=` **都**是 `/usr/local/bin/fcitx5-sheng`；新增
   `/etc/xdg/autostart/sheng-osk-tap.desktop` → `/usr/local/bin/sheng-osk-tap-run`（包装，落日志）拉起守护。
-- **本目录只做这一件事**：双击输入框弹出键盘（外加停用"一聚焦就自动弹"）。
-  曾试验并已**全部撤销**的两项（问题多于收益，用户决定回到原始状态）：
-  1. **键盘视图预加载**（gsettings `preload-view-enabled=true` + 系统级
-     `99-sheng-osk.gschema.override`）：让展开快约 38%（0.51→0.34s），但视图复用后
-     **窗口尺寸冻结在创建那一刻** → 「收起键盘→转屏→再打开」不自适应。
-  2. **转屏守护 `sheng-osk-rotate`**：1Hz 读 `com.kylin.statusmanager.interface.get_current_rotation`，
-     只在「方向变了且键盘隐藏」时重启键盘进程以重建几何，用来兜住上面那条。
-     它确实能让两者并存，但引入了多轮新问题（曾误杀可见键盘→"转屏后键盘自动收起"；
-     限流参数过紧→"转屏后一段时间不再重建"；以及重建后键盘有"启动中不可用"的窗口）。
-     守护文件、unit、上游补丁、gschema override 均已从构建移除，应从仓库删除。
+- **本目录只做这一件事**：单击输入框弹出键盘（外加停用"一聚焦就自动弹"）。
+  本步骤还顺带做了两件「提速」事（2026-10 起固化，开关 `OSK_PRELOAD_ENV`，默认开）：
+  1. **修守护 `pgrep -x` 缺陷**：`show_keyboard()` 用 `pgrep -x kylin-virtual-keyboard`
+     判键盘是否在跑，但该进程名 21 字符 > `pgrep -x` 的 15 字符上限 → **永远判"没在跑"**
+     → 每次弹出都 spawn 一个注定抢不到 D-Bus 名的重复进程 + `sleep(1.0)`。
+     改为 `pgrep -f '^/usr/bin/kylin-virtual-keyboard'`（锚定全路径），弹出去掉这 ~1.1s。
+  2. **预加载视图 + 转屏二进制补丁**：`preload-view-enabled=true`（gschema override）
+     + `tools/sheng-kvk-rotation-fix.py` 把 `handleScreensChanged`/`updateGeometry`
+     两处可见性闸门 NOP 掉。前者让 show->可见 0.47→0.32s（约快 38%）；后者修掉预加载
+     带来的「键盘收起时转屏、再打开尺寸冻结」缺陷（转屏时按实时 QScreen 重算几何），
+     所以转屏自适应与原来一致。曾试过的 `sheng-osk-rotate` 运行时守护（转屏时重启键盘
+     重建几何）问题多于收益，已废弃（保留文件仅供参考）。
      顺带记录：键盘本身有已知崩溃（`screenwatcher` 旋转回调里 `QWindow::screen()` 空指针，
-     多发生在**转屏瞬间**），所以「方向变化 + 进程消失」会撞在一起，任何重建方案都得先解决这个。
+     多发生在**转屏瞬间**），是独立上游 bug，本改动不引入也不解决。
 - 落地文件：`system_files_openkylin/usr/local/lib/sheng-osk-gate.so`、
   `system_files_openkylin/usr/local/bin/sheng-osk-tap.py`、
   `system_files_openkylin/usr/local/bin/{fcitx5-sheng,sheng-osk-tap-run}`、
@@ -564,11 +680,11 @@ applied = clamp(curve(lux) + bias, 1, 100)
   `tools/sheng-osk-gate.c`。
 
 > **效果**：界面打开自动聚焦 / 微信切好友 → **不弹**（单击好友、点按钮、滚动、双击文件夹都不弹，
-> 因为那些时刻 `sheng-osk-textactive=0`）；**双击输入框 → 弹**。
+> 因为那些时刻 `sheng-osk-textactive=0`）；**单击输入框 → 弹**。
 
 #### 启动顺序陷阱：垫片「有时在、有时不在」（真机踩过，2026-10-09 定位）
 
-**症状**：重启后双击输入框**没反应**，且表现为**偶发**——有的开机正常、有的必坏；此前一直查不出，
+**症状**：重启后单击输入框**没反应**，且表现为**偶发**——有的开机正常、有的必坏；此前一直查不出，
 因为守护 stderr 被丢进 `/dev/null`，整个链路不可观测。
 
 **根因**：`fcitx5` 有两条启动路径，而 `org.fcitx.Fcitx5` 这个总线名**只能被一方抢到**，输的一方
@@ -580,7 +696,7 @@ applied = clamp(curve(lux) + bias, 1, 100)
    `kylin-virtual-keyboard` 会先来要这个名字，所以**常常是这条赢**。
 
 原先**只有 (1) 带 `LD_PRELOAD`**。于是 (2) 赢的那些开机里 fcitx5 是**裸启动**的：垫片没进 →
-没人写 `sheng-osk-textactive`（**文件根本不存在**）→ 守护把每次双击都正确识别后又按设计
+没人写 `sheng-osk-textactive`（**文件根本不存在**）→ 守护把每次单击都正确识别后又按设计
 `skip (no text field focused)` → **键盘根本弹不出来**。
 
 **修法**：两条路径都 `exec` 包装脚本 `fcitx5-sheng`（内含 `LD_PRELOAD`），谁先赢都带垫片。
@@ -589,13 +705,13 @@ applied = clamp(curve(lux) + bias, 1, 100)
 `;` `$` `&` `>` 和 `%` 字段码，`desktop-file-validate` 会报错），所以逻辑必须落在包装脚本里。
 
 **教训（排查手段）**：守护 stderr 必须落盘。现在由 `sheng-osk-tap-run` 写到 `/tmp/osk-tap/tap.log`
-（含 `--- session start ---` 与每次 `tap` / `double-tap … -> show|skip(原因)`），
-一眼就能区分「双击没识别」和「识别了但被 skip」。
+（含 `--- session start ---` 与每次 `tap` … -> show|skip(原因)`），
+一眼就能区分「单击没识别」和「识别了但被 skip」。
 
 > **排查/调参**：垫片把 show/hide 记到 `$XDG_RUNTIME_DIR/sheng-osk-req.log`，标记写 `…/sheng-osk-textactive`
 > （该文件在 `/run/user/1000/`，**会话结束即清空**，所以每次开机都从 0 开始 —— 这是设计，不是 bug）；
-> 守护把每次点击/双击写到 `/tmp/osk-tap/tap.log`。阈值在 `sheng-osk-tap.py` 顶部
-> （触摸单位 ≈0.1px，所以 `DBL_TAP_DIST=350` 实际只有 **35px**、`MAX_TAP_MOVE=260` 只有 **26px**；
+> 守护把每次点击写到 `/tmp/osk-tap/tap.log`。阈值在 `sheng-osk-tap.py` 顶部
+> （触摸单位 ≈0.1px，所以 `MAX_TAP_MOVE=260` 只有 **26px**；
 > 觉得"手抖就不认"就调大）。
 > **撤销**：还原 `/etc/xdg/autostart/fcitx5.desktop`（备份 `fcitx5.desktop.orig.bak`）、还原
 > `/usr/share/dbus-1/services/org.fcitx.Fcitx5.service`（设备上手工改的备份是

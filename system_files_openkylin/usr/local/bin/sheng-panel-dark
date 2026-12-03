@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+# sheng-panel-dark
+# ---------------------------------------------------------------------------
+# Xiaomi Pad 6S Pro (sheng) / openKylin 3.0.
+#
+# Problem this solves
+# -------------------
+# Blanking the panel makes the NVT touch controller reset its firmware; the
+# userspace touch processor (xiaomi-sheng-thp) then releases the contacts it
+# knew about.  kylin-wlcom treats *any* input event as user activity and turns
+# the panel back on right after we blanked it (measured: dpms Off -> On within
+# tens of ms).  Re-blanking through the compositor is far too slow to hide it:
+# wlcom's own DPMS-off takes ~500 ms to land (measured), so the user sees a
+# visible "flash" no matter which client asks.
+#
+# The backlight, however, is immediate: writing /sys/class/backlight/*/bl_power
+# = 4 kills the light in well under a millisecond (exposed to userspace as the
+# fb-blank powerdown).  So while the panel is *supposed* to be dark we keep
+# bl_power pinned at 4; if a stray unblank comes in and the compositor restores
+# the backlight, this daemon puts it back within ~5 ms -> the flash becomes
+# invisible, and the input stream is never touched (EVIOCGRAB broke touch).
+#
+# Contract with sheng-screen-toggle
+# ---------------------------------
+#   /run/user/<uid>/sheng-keepdark   exists + fresh (<= FRESH s) = "keep dark"
+# The toggle creates it before blanking, refreshes it while its guard runs and
+# removes it when the user wakes the panel.  A stale/leftover flag can never
+# lock the screen dark forever: the flag expires after FRESH seconds and the
+# daemon then restores bl_power=0 if the panel is on.
+#
+# Runs as root (bl_power is root-writable); no other privileges needed.
+# ---------------------------------------------------------------------------
+import glob
+import os
+import time
+
+FLAG_GLOB = "/run/user/*/sheng-keepdark"
+LIGHT_GLOB = "/run/user/*/sheng-lightreq"
+BL_GLOB = "/sys/class/backlight/*/bl_power"
+DPMS = "/sys/class/drm/card0/card0-DSI-1/dpms"
+
+FRESH = 10.0          # a flag older than this is treated as stale
+POLL = 0.005          # while keeping dark: 5 ms
+IDLE = 0.05           # otherwise
+UNPIN_AFTER = 0.6     # safety: restore the backlight if our pin outlived the flag
+
+
+def read(path):
+    try:
+        with open(path) as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def write(path, value):
+    try:
+        with open(path, "w") as fh:
+            fh.write(value)
+        return True
+    except OSError:
+        return False
+
+
+def keep_dark_requested():
+    for flag in glob.glob(FLAG_GLOB):
+        try:
+            age = time.time() - os.stat(flag).st_mtime
+        except OSError:
+            continue
+        if age <= FRESH:
+            return True
+    return False
+
+
+def panel_on():
+    for node in ["/sys/class/drm/card0/card0-DSI-1/dpms"] + \
+            sorted(glob.glob("/sys/class/drm/card*-DSI-1/dpms")):
+        val = read(node)
+        if val is None:
+            continue
+        return val.lower() == "on"
+    return True
+
+
+def main():
+    nodes = sorted(glob.glob(BL_GLOB))
+    if not nodes:
+        return 1
+    pinned = False
+    unpin_deadline = 0.0
+    while True:
+        if keep_dark_requested():
+            for node in nodes:
+                if read(node) not in ("4", None):
+                    write(node, "4")
+            pinned = True
+            unpin_deadline = 0.0
+            time.sleep(POLL)
+            continue
+
+        # "turn the light back on" request from sheng-screen-toggle: the wayland
+        # dpms-on path does not always re-issue the kernel's FB_BLANK_UNBLANK, so
+        # bl_power can be left at 4 (panel on, backlight off).
+        for req in glob.glob(LIGHT_GLOB):
+            for node in nodes:
+                if read(node) not in ("0", None):
+                    write(node, "0")
+            try:
+                os.unlink(req)
+            except OSError:
+                pass
+            pinned = False
+            unpin_deadline = 0.0
+
+        # Safety net: if we pinned and the request is gone but the panel is on,
+        # make sure we do not leave it dark (leaked flag / killed toggle).
+        if pinned:
+            if unpin_deadline == 0.0:
+                unpin_deadline = time.time() + UNPIN_AFTER
+            elif time.time() >= unpin_deadline and panel_on():
+                for node in nodes:
+                    if read(node) not in ("0", None):
+                        write(node, "0")
+                pinned = False
+                unpin_deadline = 0.0
+        time.sleep(IDLE)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

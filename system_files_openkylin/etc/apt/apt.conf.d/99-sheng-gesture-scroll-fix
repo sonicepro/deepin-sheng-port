@@ -1,0 +1,6 @@
+// Re-apply the sheng custom ukui gesture lib after any dpkg/apt operation.
+// A (re)install/upgrade of libqt5-gesture-extensions1 overwrites the custom
+// .so (and resets its soname symlink); a stray app-store uninstall / cleanup
+// can also repoint the symlink. Re-apply right after every apt/dpkg run.
+// Idempotent; no-op when the lib is absent.
+DPkg::Post-Invoke { "/usr/local/sbin/sheng-gesture-scroll-fix.sh || true"; };

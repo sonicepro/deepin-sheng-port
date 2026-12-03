@@ -3,11 +3,11 @@
 #
 # WHY THIS WRAPPER EXISTS
 #   sheng-osk-gate.so is an LD_PRELOAD shim for sheng-osk-tap.py (the
-#   "double-tap a text field to open the on-screen keyboard" feature).  Its
+#   "tap a focused text field to open the on-screen keyboard" feature).  Its
 #   fcitx::UserInterfaceManager::showVirtualKeyboard() marks "a text field is
 #   focused" by writing $XDG_RUNTIME_DIR/sheng-osk-textactive=1, and swallows the
-#   automatic pop.  sheng-osk-tap.py opens the keyboard on a deliberate
-#   DOUBLE-tap *only* while that file reads "1".
+#   automatic pop.  sheng-osk-tap.py opens the keyboard on a single tap *only*
+#   while that file reads "1".
 #
 #   fcitx5 can be started two ways here, and only ONE of them wins the
 #   org.fcitx.Fcitx5 bus name; the loser exits and unloads its addons:
@@ -22,9 +22,9 @@
 #   boots where D-Bus activation won, fcitx5 ran WITHOUT the gate:
 #       - showVirtualKeyboard() was never intercepted
 #       - $XDG_RUNTIME_DIR/sheng-osk-textactive was never created
-#       - sheng-osk-tap.py classified every double-tap correctly and then
+#       - sheng-osk-tap.py classified every tap correctly and then
 #         skipped it with "skip (no text field focused)"
-#   i.e. the keyboard would not open on double-tap at all.  Symptom was
+#   i.e. the keyboard would not open on a tap at all.  Symptom was
 #   non-deterministic across reboots because it depended on which path came
 #   first, and it was invisible because the daemon's stderr went to /dev/null.
 #

@@ -1,0 +1,14 @@
+[Unit]
+Description=Sheng power key on the lock screen (blank the panel; media-keys ignores the key while locked)
+Documentation=file:///usr/local/bin/sheng-pwrkey-locked
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/sheng-pwrkey-locked
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

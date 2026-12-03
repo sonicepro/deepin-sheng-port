@@ -1,0 +1,178 @@
+From: kylin-wlcom white block investigation
+Subject: [PATCH] blur: use the current frame backdrop for the realtime blur
+
+The realtime blur sampled the output buffer captured in
+blur_frame_render_begin, which points at the *previous* frame content. At that
+moment the frame still contains the surface being blurred (a panel popup, a
+menu, ...), so the blur output is the blurred surface itself and it is composited
+back over its own area as an opaque block. Because only the damage region is
+blurred, the artifact has hard edges that follow the repaint (hover, slide in,
+...) and appears as a white rectangular block inside popups.
+
+Copy the current target framebuffer instead: the scene render clears the damage
+region and paints the wallpaper and all nodes below the blurred node before it is
+drawn, so that content is the correct backdrop.
+
+---
+diff --git a/src/effect/blur.c b/src/effect/blur.c
+index 60fac05..a6a7409 100644
+--- a/src/effect/blur.c
++++ b/src/effect/blur.c
+@@ -24,12 +24,16 @@ struct blur_output_data {
+     pixman_region32_t unaffected_region;
+     struct blur_task *blur_task;
+ 
+     struct scene_output *output;
+     struct opengl_texture *blurred_wallpaper;
+     struct opengl_texture *blurred_screenlock;
++    /* copy of what has already been painted in the current frame, used as the
++     * input of the realtime blur (the frame begin capture still contains the
++     * blurring surface itself from the previous frame) */
++    struct opengl_texture *blur_source;
+     struct wl_listener output_destroy;
+ 
+     struct wlr_buffer *output_buffer;
+     struct wl_listener buffer_destroy;
+ };
+ 
+@@ -203,18 +207,12 @@ static bool blur_render_background_buffer(struct blur_output_data *output_data,
+ 
+     if (!blurred) {
+         return false;
+     }
+ 
+     float alpha = (options->alpha ? *options->alpha : 1.0f) * options->blur->alpha;
+-    kywc_log(KYWC_ERROR,
+-             "BLURBG type=%d dst=%d,%d %dx%d dmgrects=%d upd=%d tex=%ux%u out=%dx%d blur_a=%.2f",
+-             blur_type, options->dst_box->x, options->dst_box->y, options->dst_box->width,
+-             options->dst_box->height, pixman_region32_n_rects(damaged_blur_region), update,
+-             blurred->wlr_texture.width, blurred->wlr_texture.height, output->width,
+-             output->height, options->blur->alpha);
+     const struct render_texture_options texture_options = {
+         .base = {
+             .texture = &blurred->wlr_texture,
+             .src_box = {
+                 .x = options->dst_box->x,
+                 .y = options->dst_box->y,
+@@ -234,12 +232,61 @@ static bool blur_render_background_buffer(struct blur_output_data *output_data,
+     };
+     /* render blurred background texture */
+     opengl_render_pass_add_texture(target->render_pass, &texture_options);
+     return true;
+ }
+ 
++/*
++ * Copy what the current target framebuffer already holds into a cached texture
++ * and use it as the realtime blur input.
++ *
++ * The scene render clears the damage region and paints the wallpaper and all
++ * nodes below the current one before this node is drawn, so the framebuffer is
++ * the correct backdrop at this point. The texture captured in
++ * blur_frame_render_begin points at the previous frame's output buffer instead,
++ * where the surface being blurred (e.g. a panel popup) is still present, so
++ * blurring it paints the surface back over itself as an opaque block.
++ */
++static struct opengl_texture *blur_copy_current_target(struct blur_output_data *output_data,
++                                                       struct opengl_render_pass *target_pass,
++                                                       struct wlr_output *output)
++{
++    struct opengl_texture *texture = output_data->blur_source;
++    if (texture && (texture->wlr_texture.width != (uint32_t)output->width ||
++                    texture->wlr_texture.height != (uint32_t)output->height)) {
++        opengl_texture_destroy(texture);
++        output_data->blur_source = NULL;
++        texture = NULL;
++    }
++
++    if (!texture) {
++        texture = opengl_texture_create_with_fbo(blur_config.renderer, output->width,
++                                                 output->height, GL_RGBA, GL_LINEAR);
++        if (!texture) {
++            return NULL;
++        }
++        output_data->blur_source = texture;
++    }
++
++    GLint prev_fbo = 0, prev_texture = 0, prev_active = GL_TEXTURE0;
++    glGetIntegerv(GL_ACTIVE_TEXTURE, &prev_active);
++    glActiveTexture(GL_TEXTURE0);
++    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_texture);
++    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &prev_fbo);
++
++    glBindFramebuffer(GL_FRAMEBUFFER, opengl_render_pass_get_fbo(target_pass));
++    glBindTexture(GL_TEXTURE_2D, texture->tex);
++    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, output->width, output->height);
++
++    glBindTexture(GL_TEXTURE_2D, prev_texture);
++    glActiveTexture(prev_active);
++    glBindFramebuffer(GL_FRAMEBUFFER, prev_fbo);
++
++    return texture;
++}
++
+ static void blur_render(struct scene_render_target *target,
+                         const struct blur_render_options *options,
+                         const pixman_region32_t *damaged_blur_region)
+ {
+     struct blur_data *data = &effect_blur_data;
+     if (!data->current_output_data) {
+@@ -254,13 +301,24 @@ static void blur_render(struct scene_render_target *target,
+     }
+ 
+     struct opengl_render_pass *target_pass =
+         opengl_render_pass_from_wlr_render_pass(target->render_pass);
+ 
+     struct wlr_texture *tmp_texture = NULL;
+-    struct opengl_texture *in_tex = data->current_output_texture;
++    struct opengl_texture *in_tex = NULL;
++    /* the realtime blur has to read the backdrop of the node, which this frame
++     * has already painted (the background is cleared and repainted in the
++     * damage region before the node is rendered). the texture captured in
++     * frame_render_begin is the previous frame content and still contains the
++     * blurring surface itself, */
++    if (target_pass->buffer && output) {
++        in_tex = blur_copy_current_target(data->current_output_data, target_pass, output);
++    }
++    if (!in_tex) {
++        in_tex = data->current_output_texture;
++    }
+     if (!in_tex && target_pass->buffer) {
+         tmp_texture = opengl_texture_from_buffer(&blur_config.renderer->wlr_renderer,
+                                                  target_pass->buffer->buffer);
+         in_tex = tmp_texture ? opengl_texture_from_wlr_texture(tmp_texture) : NULL;
+     } else if (!in_tex && target_pass->texture) {
+         in_tex = target_pass->texture;
+@@ -274,17 +332,12 @@ static void blur_render(struct scene_render_target *target,
+         .out_fbo = opengl_render_pass_get_fbo(target_pass),
+         .iterations = options->blur->iterations,
+         .offset = options->blur->offset,
+         .clip = damaged_blur_region,
+         .apply_blur = options,
+     };
+-    kywc_log(KYWC_ERROR, "BLURR type=%d dst=%d,%d %dx%d dmgrects=%d in=%ux%u",
+-             options->blur->type, options->dst_box->x, options->dst_box->y,
+-             options->dst_box->width, options->dst_box->height,
+-             pixman_region32_n_rects(damaged_blur_region), in_tex->wlr_texture.width,
+-             in_tex->wlr_texture.height);
+     blur_task_render(data->current_output_data->blur_task, &task_options);
+ 
+     if (tmp_texture) {
+         wlr_texture_destroy(tmp_texture);
+     }
+ }
+@@ -611,12 +664,15 @@ static void blur_output_data_destroy(struct blur_output_data *data)
+     if (data->blurred_wallpaper) {
+         opengl_texture_destroy(data->blurred_wallpaper);
+     }
+     if (data->blurred_screenlock) {
+         opengl_texture_destroy(data->blurred_screenlock);
+     }
++    if (data->blur_source) {
++        opengl_texture_destroy(data->blur_source);
++    }
+     blur_task_destroy(data->blur_task);
+     pixman_region32_fini(&data->unaffected_region);
+     wl_list_remove(&data->link);
+     free(data);
+ }
+ 

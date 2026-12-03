@@ -36,6 +36,29 @@ SCREEN_OFF = os.path.join(
     os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid()),
     "sheng-panel-off")
 
+# "blank in flight" flag written by sheng-screen-toggle *before* it locks, and
+# removed once the panel is really off.  It closes the race the two signals above
+# cannot see: `kscreen-doctor -d off` needs 0.6-1.2 s to land, so while it is in
+# flight the panel still reads "On"; a rotation issued in that window gets its
+# output reconfiguration committed *after* the blank, and the panel lights up
+# again right away (measured on sheng: Off -> On in 31 ms, on the very lock that
+# raced an auto-rotate).  The marker is ignored once older than
+# BLANKING_MAX_AGE, so a crashed/killed sheng-screen-toggle can never freeze
+# rotation forever.
+BLANKING = os.path.join(
+    os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid()),
+    "sheng-blanking")
+BLANKING_MAX_AGE = 5.0
+
+
+def blanking_in_progress():
+    """True while sheng-screen-toggle is blanking the panel (see BLANKING)."""
+    try:
+        age = time.time() - os.stat(BLANKING).st_mtime
+    except OSError:
+        return False
+    return age <= BLANKING_MAX_AGE
+
 
 def _read(path):
     try:
@@ -147,10 +170,12 @@ def main():
                 if o is None or o == cur:
                     pending = None
                     continue
-                # Panel blanked -> a rotation would un-blank it; skip (and let the
-                # next sample after it comes back rotate if needed).  Honour both
-                # the state marker and the real DPMS state (see panel_is_off).
-                if os.path.exists(SCREEN_OFF) or panel_is_off():
+                # Panel blanked (or a blank is in flight) -> a rotation would
+                # un-blank it; skip and let the next sample after it comes back
+                # rotate if needed.  Honour the state marker, the "blank in
+                # flight" flag and the real DPMS state (see panel_is_off).
+                if os.path.exists(SCREEN_OFF) or panel_is_off() \
+                        or blanking_in_progress():
                     pending = None
                     continue
                 now = time.time()

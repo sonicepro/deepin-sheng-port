@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=sheng OSK tap
-Name[zh_CN]=双击输入框弹出屏幕键盘
-Comment=Open the on-screen keyboard on a double-tap of a text field
+Name[zh_CN]=单击输入框弹出屏幕键盘
+Comment=Open the on-screen keyboard on a tap of a focused text field
 Exec=/usr/local/bin/sheng-osk-tap-run
 Terminal=false
 NoDisplay=true

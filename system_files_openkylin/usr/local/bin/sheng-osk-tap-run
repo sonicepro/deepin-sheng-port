@@ -1,13 +1,13 @@
 #!/bin/sh
-# sheng-osk-tap-run — launch the double-tap OSK daemon with logging.
+# sheng-osk-tap-run — launch the OSK tap daemon with logging.
 #
 # The autostart entry runs this instead of sheng-osk-tap.py directly, so the
-# daemon's stderr (every tap / double-tap / skip decision, see its log()) lands
+# daemon's stderr (every tap / skip decision, see its log()) lands
 # in a file we can read afterwards.  Its stderr used to go to /dev/null, which
 # made "why didn't the keyboard pop?" unanswerable -- including the boot-race
 # bug where fcitx5 started without sheng-osk-gate.so (see /usr/local/bin/
-# fcitx5-sheng), so every double-tap was logged as
-# "double-tap(x,y) -> skip (no text field focused)" and nothing appeared.
+# fcitx5-sheng), so every tap was logged as
+# "tap(x,y) -> skip (no text field focused)" and nothing appeared.
 #
 # The desktop Exec= line has to stay a single plain path: desktop-entry(5) does
 # not allow unquoted ';', '$', '&', '>' or "%" field codes, and

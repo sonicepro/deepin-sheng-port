@@ -1,0 +1,15 @@
+[Unit]
+Description=Sheng ukui gesture fix: install custom libqt5-gesture-extensions (finger-tap open + theme-switch crash)
+Documentation=https://github.com/sonicepro/deepin-sheng-port
+# 以“安全副本”存在为准（即便安装位置被删 / 软链被指错，只要副本在就自愈）
+ConditionPathExists=/usr/local/share/sheng/sheng-gesture-extensions.so.1.0.0
+# 必须在任何 Qt app（含 greeter/display-manager）加载该库之前修好。
+Before=display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/sheng-gesture-scroll-fix.sh
+
+[Install]
+WantedBy=multi-user.target

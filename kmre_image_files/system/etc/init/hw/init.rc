@@ -793,7 +793,17 @@ on post-fs-data
     # sys.memfd_use set to false by default, which keeps it disabled
     # until it is confirmed that apps and vendor processes don't make
     # IOCTLs on ashmem fds any more.
-    # setprop sys.use_memfd false
+    #
+    # sheng/kmre: kmre writes sys.use_memfd=true into /data/local.prop (because
+    # its memfd probe succeeds), so apps use memfd-*emulated* ashmem. On this
+    # mainline kernel memfd cannot express a read-only ashmem region (F_ADD_SEALS
+    # -> EPERM), so Chromium's PlatformSharedMemoryRegion::Take() mask check
+    # (platform_shared_memory_region_android.cc:189) fails -> SIGTRAP -> WebView
+    # renderer crash ("click a page -> freeze -> back to previous page").
+    # We now ship a real /dev/ashmem (ashmem_linux.ko), so force the ashmem path.
+    # This runs after /data/local.prop is loaded and before zygote starts, so it
+    # wins over kmre's value; the zygotes inherit it.
+    setprop sys.use_memfd false
 
     # Set fscklog permission
     chown root system /dev/fscklogs/log

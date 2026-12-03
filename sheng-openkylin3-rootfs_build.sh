@@ -71,22 +71,29 @@
 #                       when AI is stripped (REMOVE_AI=1), off when AI is kept
 #                       (智能空间 then works). Set =1/=0 to override.
 #       GESTURE_SCROLL_FIX_ENV=0 (optional — skip the ukui touch-gesture fix.
-#                       ukui's libqt5-gesture-extensions grabs each scroll-area
-#                       viewport with QScroller::TouchGesture, which makes Qt stop
-#                       synthesizing mouse from touch, so peony (opens on mouse
-#                       double-click) can't open folders by finger in a scrollable
-#                       view. The fix switches it to LeftMouseButtonGesture (touch
-#                       is synthesized to mouse again -> double-click works, and the
-#                       scroller now drives mouse-drag flick -> one-finger scroll
-#                       kept); default: on
+#                       openKylin's libqt5-gesture-extensions 4.0.1.0 grabs each
+#                       scroll-area viewport EAGERLY in registerWidget (and
+#                       mishandles unregister) — which both breaks peony's
+#                       finger-tap-to-open AND makes "设置→个性化→主题" freeze/crash
+#                       on theme switch (the repeated register/unregister on
+#                       repolish corrupts Qt QGestureManager's recognizer map).
+#                       The fix installs a custom-built libqt5-gesture-extensions
+#                       (built from upstream 4.0.0.0: lazy / event-filter based, so
+#                       repolish never touches the gesture table; still
+#                       LeftMouseButtonGesture → one-finger scroll kept); default: on
 #       OSK_TAP_ENV=0 (optional — skip the on-screen-keyboard change: stop
 #                       kylin-virtual-keyboard from popping when an app focuses a
 #                       text field (an LD_PRELOAD gate on fcitx5), and instead open
-#                       it on a DOUBLE-tap of the screen — but only while a text
-#                       field is focused, so a double-tap on (say) a file-manager
+#                       it on a tap of the screen — but only while a text
+#                       field is focused, so a tap on (say) a file-manager
 #                       folder does nothing.  See install_osk_tap for the fcitx5
 #                       start-order trap that made this non-deterministic across
 #                       reboots); default: on
+#       OSK_PRELOAD_ENV=0 (optional — skip the keyboard popup speedup: the
+#                       preload-view-enabled=true gschema override + the
+#                       sheng-kvk-rotation-fix.py binary patch that keeps the
+#                       keyboard resized correctly across rotation while its view
+#                       is preloaded); default: on
 #       FP_UNLOCK_WAKE_ENV=0 (optional — skip the fingerprint "unlock lights the
 #                       panel" daemon: while the panel is DPMS-off and the lock
 #                       screen holds the fingerprint armed, a successful match
@@ -103,6 +110,16 @@
 #                       sheng-lock-on-login immediately locks the session, so the
 #                       desktop preloads during boot BEHIND the lock screen and the
 #                       user still types a password (fast login)); default: on
+#       WLCOM_BLUR_FIX_ENV=0 (optional — skip the compositor popup "white block"
+#                       fix. kylin-wlcom blurs the PREVIOUS frame's output buffer
+#                       as the realtime blur input, and that frame still holds
+#                       the popup itself, so any partial repaint (tap / hover /
+#                       slide-in) leaves an opaque white rectangle with
+#                       damage-shaped edges inside the popup. The fix copies the
+#                       current frame's backdrop instead (src/effect/blur.c
+#                       only; patch: docs/patches/kylin-wlcom-blur-realtime-source.patch,
+#                       rebuilt binary: tools/kylin-wlcom-1.3.1-ok36-blurfix);
+#                       default: on
 #
 # Output (one per boot mode):
 #   openkylin_<ver>_<mode>_<ts>.img.gz   (Android-sparse ext4 rootfs, gzip)
@@ -441,6 +458,10 @@ KMRE_IMAGE_OVERLAY="${KMRE_IMAGE_OVERLAY:-$SCRIPT_DIR/kmre_image_files.tar}"
 # 给 kmre 容器镜像 tar 打补丁。上游 tar 是**未打补丁的原始镜像（2 层）**——缺
 # 32 位 boringssl/dex2oat/binder/vold/ethernet 修复，直接刷机 Android 会重启循环、
 # 无网。用本仓库的 kmre_image_files.tar（含实机已打好补丁的镜像文件）覆盖回去。
+# overlay 里另含媒体栈修复：vendor/etc/vintf/manifest.xml（media.omx 降级 passthrough）
+# + system/lib64/libstagefright.so（OmxInfoBuilder 缺 IOmxStore 时返回 OK）——
+# 否则媒体类 app（哔哩哔哩等）要么 ANR 卡死、要么启动即 native 崩溃循环。
+# 详见 DEVELOPMENT.md「kmre 安卓媒体 app 无响应/闪退」与 tools/sheng-kmre-omx-media-fix.sh。
 # 须在装完 kmre（tar 就位）后调用；CI runner 自带 docker（arm64 原生）。
 patch_kmre_image() {
     local rootdir="$1"
@@ -457,11 +478,47 @@ patch_kmre_image() {
     echo "   补 kmre 容器镜像 ${image}（覆盖 32 位/binder/ethernet 修复）..."
     docker load -i "$tar" >/dev/null
     local cid; cid="$(docker create --platform linux/arm64 "$image")"
-    docker cp "$KMRE_IMAGE_OVERLAY" "$cid:/"
+    # 应用 overlay。注意：`docker cp <tar> cid:/` **不解压**归档（只是把 .tar 文件丢进 /），
+    # 而整目录 cp 会撞软链（`/vendor` → `/system/vendor`，报 "cannot overwrite
+    # non-directory /vendor"）。故在宿主解压后**逐文件** cp：既跟随软链，又保留权限位。
+    local odir; odir="$(mktemp -d)"
+    if tar -xf "$KMRE_IMAGE_OVERLAY" -C "$odir" 2>/dev/null; then
+        local _f
+        ( cd "$odir" && find . -type f -printf '%P\n' ) | while IFS= read -r _f; do
+            docker cp "$odir/$_f" "$cid:/$_f" >/dev/null 2>&1 || \
+                echo "   警告: 覆盖 /$_f 失败" >&2
+        done
+    else
+        echo "   警告: 解压 $KMRE_IMAGE_OVERLAY 失败，退回直接 docker cp（可能不生效）" >&2
+        docker cp "$KMRE_IMAGE_OVERLAY" "$cid:/"
+    fi
+    rm -rf "$odir"
     docker commit "$cid" "$image" >/dev/null
     docker rm "$cid" >/dev/null
     docker save "$image" -o "$tar"
     echo "   kmre 容器镜像已重打（$(du -h "$tar" | cut -f1)）"
+}
+
+# 安装 ashmem 内核模块（真 /dev/ashmem）——修 kmre WebView 崩溃。
+# sm8550 主线内核没有 ashmem，Android 退化成用 memfd 模拟；本内核 memfd 无法表达
+# 只读 ashmem 区域（F_ADD_SEALS -> EPERM）-> Chromium PlatformSharedMemoryRegion::Take()
+# 掩码自检 SIGTRAP -> WebView 渲染进程崩（"点某些页面->卡住->回上一页"）。装上真
+# ashmem 模块 + 开机自载；容器侧另由 kmre_image_files 的 init.rc 设 sys.use_memfd=false。
+# 须在注入内核 deb（kver 就位）之后调用。
+install_ashmem_module() {
+    local rootdir="$1"
+    local payload="$SCRIPT_DIR/ashmem_payload/ashmem_linux.ko"
+    [ -f "$payload" ] || { echo "   跳过: 未找到 ashmem_payload/ashmem_linux.ko" >&2; return 0; }
+    local kver; kver="$(detect_kernel_module_dir "$rootdir")" || true
+    [ -n "$kver" ] || { echo "   警告: 未定位内核模块目录，跳过 ashmem 模块" >&2; return 0; }
+    local modroot
+    if [ -d "$rootdir/usr/lib/modules/$kver" ]; then modroot="$rootdir/usr/lib/modules/$kver"
+    else modroot="$rootdir/lib/modules/$kver"; fi
+    install -Dm644 "$payload" "$modroot/kernel/drivers/staging/android/ashmem_linux.ko"
+    mkdir -p "$rootdir/etc/modules-load.d"
+    printf 'ashmem_linux\n' > "$rootdir/etc/modules-load.d/ashmem.conf"
+    chroot "$rootdir" depmod -a "$kver" 2>/dev/null || true
+    echo "   ashmem_linux.ko 安装 + 开机自载，kver=$kver"
 }
 
 install_kmre() {
@@ -803,19 +860,103 @@ install_peony_idm_fix() {
     echo "   peony IDM 服务已掩码 (~/.config/systemd/user/…->/dev/null)"
 }
 
-# --- ukui 触摸手势：让可滚动目录里"手指点按能打开文件夹"且保留一指滚动 -----------
-# UKUI 手势插件 libqt5-gesture-extensions 对滚动区 viewport 调
-#   QScroller::grabGesture(viewport, TouchGesture) → 给 viewport 设 WA_AcceptTouchEvents
-#   → Qt 不再把触摸合成鼠标 → peony(靠鼠标双击打开)在可滚动目录里手指点不开（放得下
-#   不滚动的目录仍正常；鼠标不受影响）。修法：把手势类型改成 LeftMouseButtonGesture
-#   （触摸仍合成鼠标→双击成立；QScroller 改抓鼠标拖拽→一指滚动保留）。就地打 .so 字节补丁。
-# 见 tools/sheng-gesture-scroll-fix.sh。GESTURE_SCROLL_FIX_ENV=0 可跳过。
+# --- ukui 触摸手势：修「手指点不开文件夹」+「切主题崩溃」+ 保留一指滚动 -----------
+# openKylin 3.0 自带的 libqt5-gesture-extensions 4.0.1.0 里 SlideGesture::registerWidget
+# 对滚动区 viewport **立即** QScroller::grabGesture(viewport, TouchGesture)，而
+# unregisterWidget 又对**错误对象**(widget 而非 viewport)调 ungrabGesture → 手势
+# recognizer 只增不减。后果：
+#   1) 触摸被当 TouchGesture 接收 → Qt 不再合成鼠标 → peony(靠鼠标双击打开)在可滚动
+#      目录里手指点不开；
+#   2) 设置→个性化→主题 切主题触发全局 repolish → 反复 register/unregister 手势 → Qt 5.15
+#      QGestureManager 遍历 recognizer QMap 时被并发删改、链表损坏 → 触摸事件 filterEvent
+#      里 nextNode() 死循环（88% CPU 卡死）；recognizer 又从不正确注销 → 指向已销毁
+#      viewport → 悬垂 → 下一次触摸 use-after-free SIGSEGV（全桌面 Qt 进程连锁崩溃）。
+# 修法：**换实现**（不打字节补丁）——用上游 4.0.0.0 源码重编：registerWidget 只
+#   installEventFilter，QScroller::grabGesture 在 eventFilter 里**拖动时才惰性调用**；
+#   切主题 repolish 只挂/摘 event filter，完全不碰 Qt 手势表（不死循环、不崩溃），
+#   拖动照常一指滚动（LeftMouseButtonGesture，触摸仍合成鼠标，文件名双击也正常）。
+#   定制 .so = tools/sheng-gesture-extensions.so.1.0.0（源码/编译见
+#   tools/qt5-gesture-extensions-src.tar.gz、tools/build-gesture-extensions.sh），
+#   由 tools/sheng-gesture-scroll-fix.sh 装进 rootfs。
+# GESTURE_SCROLL_FIX_ENV=0 可跳过。
+# 另外装「自愈守护」：开机 oneshot(sheng-gesture-scroll-fix.service) + apt Post-Invoke
+# 钩子(99-sheng-gesture-scroll-fix)，防 libqt5-gesture-extensions1 升级/重装把定制 .so 覆盖回原版。
 GESTURE_SCROLL_FIX_ENV="${GESTURE_SCROLL_FIX_ENV:-1}"
 
 install_gesture_scroll_fix() {
     local rootdir="$1"
-    echo "==> 修补 ukui 触摸手势（修可滚动目录里手指点不开文件夹 + 保留一指滚动）..."
+    echo "==> 修补 ukui 触摸手势（换定制 libqt5-gesture-extensions：修切主题崩溃 + 保留一指滚动）..."
+    # 0) 落定制 .so 到 rootfs 共享目录（安装脚本 & 自愈从这读）
+    install -Dm644 "$SCRIPT_DIR/tools/sheng-gesture-extensions.so.1.0.0" \
+        "$rootdir/usr/local/share/sheng/sheng-gesture-extensions.so.1.0.0"
+    # 1) 装到 libqt5 目录 + 修 soname 软链
     bash "$SCRIPT_DIR/tools/sheng-gesture-scroll-fix.sh" "$rootdir"
+    # 2) 落「自愈守护」：脚本进 /usr/local/sbin，开机 oneshot + apt Post-Invoke 钩子
+    install -Dm755 "$SCRIPT_DIR/tools/sheng-gesture-scroll-fix.sh" \
+        "$rootdir/usr/local/sbin/sheng-gesture-scroll-fix.sh"
+    install -Dm644 "$SCRIPT_DIR/system_files_openkylin/etc/systemd/system/sheng-gesture-scroll-fix.service" \
+        "$rootdir/etc/systemd/system/sheng-gesture-scroll-fix.service"
+    install -Dm644 "$SCRIPT_DIR/system_files_openkylin/etc/apt/apt.conf.d/99-sheng-gesture-scroll-fix" \
+        "$rootdir/etc/apt/apt.conf.d/99-sheng-gesture-scroll-fix"
+    chroot "$rootdir" systemctl enable sheng-gesture-scroll-fix.service 2>/dev/null \
+        || echo "WARN: enable sheng-gesture-scroll-fix 失败" >&2
+    echo "   手势自愈守护已装（开机 oneshot + apt Post-Invoke 钩子）"
+}
+
+# --- 合成器弹出面板「白块」(kylin-wlcom realtime blur 取样用上一帧) --------------
+# 目标：消除快捷设置/日历/控制中心等弹出面板里一块**边缘笔直、纯白、不透明**的矩形。
+# 现象（sheng 实机）：单纯静止不会出现，必须发生一次**局部重绘**——手指点开面板、
+#   鼠标悬停到面板项目上（hover 高亮）、面板滑入/淡入动画的最后一帧。白块位置不固定，
+#   但边界总是与刚刚重绘过的那块区域重合。
+# 根因（kylin-wlcom 1.3.1-ok36，src/effect/blur.c 的 blur_task 实现）：
+#   1) blur_frame_render_begin() 每帧开始把 **output buffer** 包成纹理存进
+#      current_output_texture——那是**上一帧**的整屏；
+#   2) blur_render() 的 SCENE_BLUR_REALTIME 分支直接拿它当模糊输入，而上一帧里
+#      还带着「正在被模糊的面板自己」（白底）；
+#   3) 模糊结果 = 模糊后的面板自己，再被合成回面板原区域 → 硬边白块；
+#   4) 模糊只作用于 damage ∩ blur region，而 damage 区在帧开始时已由
+#      scene_render_target_clear_buffer() 清黑并重画下层内容，输入纹理却是清屏前
+#      抓的 → 白块边界正好等于本次局部重绘的边界。
+#   实验证伪：把 blur 的 damage 扩散从 1x 半径改成 2x，白块只是同比变大。
+# 修法：realtime 模糊改用**当前帧**目标帧缓冲作输入——此时场景已清屏并画好壁纸与
+#   该节点之下的所有节点，正是正确背景。glCopyTexSubImage2D 把目标 FBO 拷进缓存
+#   纹理（blur_output_data::blur_source，尺寸变化重建、输出销毁释放），并保存/恢复
+#   FBO、active texture、2D 纹理绑定；无 output buffer 时保留原路径兜底。
+#   只改 src/effect/blur.c，源码补丁：docs/patches/kylin-wlcom-blur-realtime-source.patch；
+#   重编产物：tools/kylin-wlcom-1.3.1-ok36-blurfix（release+strip，sha256 校验），
+#   由 tools/sheng-wlcom-blur-fix.sh 装进 rootfs（原厂备份 /var/backups）。
+# WLCOM_BLUR_FIX_ENV=0 可跳过。
+WLCOM_BLUR_FIX_ENV="${WLCOM_BLUR_FIX_ENV:-1}"
+
+install_wlcom_blur_fix() {
+    local rootdir="$1"
+    echo "==> 修补合成器弹出面板白块（realtime blur 取样用上一帧 → 改当前帧背景）..."
+    if [ ! -f "$SCRIPT_DIR/tools/kylin-wlcom-1.3.1-ok36-blurfix" ]; then
+        echo "WARN: 缺少 tools/kylin-wlcom-1.3.1-ok36-blurfix，跳过白块修复" >&2
+        return 0
+    fi
+    install -Dm644 "$SCRIPT_DIR/tools/kylin-wlcom-1.3.1-ok36-blurfix" \
+        "$rootdir/usr/local/share/sheng/kylin-wlcom-1.3.1-ok36-blurfix"
+    bash "$SCRIPT_DIR/tools/sheng-wlcom-blur-fix.sh" "$rootdir"
+}
+
+# --- kmre 屏幕键盘：只能输入中文，字母/数字/符号/删除无效 ----------------------
+# 目标：kmre 安卓输入框里，屏幕键盘（kylin-virtual-keyboard → fcitx5）的非文本键
+#   全部无效、只有中文能进。根因：fcitx5 的 DBus/portal 前端 ForwardKey 信号只带
+#   (keysym, 修饰键, isRelease) 不含键码 → fcitx5-qt 插件注入的 QKeyEvent
+#   nativeScanCode=0 → kylin-kmre-window 的 DisplayWidget::eventFilter 用
+#   nativeScanCode() 转键码时 0 查表无果 → 键被丢。物理键盘 nativeScanCode=真实
+#   XKB 键码所以正常；中文走 commitString 文本通道所以正常。
+# 修法：在 kylin-kmre-window 里读 nativeScanCode 那行加一个 trampoline：
+#   nativeScanCode==0 时用 XKeysymToKeycode(keysym) 反查 XKB 键码兜底。字节级
+#   补丁、无需重编，详见 tools/sheng-kmre-vkbd-fix.py 顶部注释（含两个踩坑：
+#   勿把跨 bl 的值放 x16/x17、ldr/str 索引编码易错）。KMRE_VKBD_FIX_ENV=0 可跳过。
+KMRE_VKBD_FIX_ENV="${KMRE_VKBD_FIX_ENV:-1}"
+
+install_kmre_vkbd_fix() {
+    local rootdir="$1"
+    echo "==> 修补 kmre 屏幕键盘（只能输入中文，字母/数字/符号/删除无效）..."
+    python3 "$SCRIPT_DIR/tools/sheng-kmre-vkbd-fix.py" "$rootdir"
 }
 
 # --- 「设置→显示器→缩放屏幕」加 250% / 275% 档 --------------------------------
@@ -907,21 +1048,21 @@ install_logind_inhibit() {
     echo "   logind 挂起等待已设为 1s（开机生效）"
 }
 
-# --- 屏幕键盘：只在「双击输入框」时弹（停用一聚焦就自动弹）+ 弹出提速 ----------
+# --- 屏幕键盘：只在「单击输入框」时弹（停用一聚焦就自动弹） ----------
 # 目标：openKylin 的屏幕键盘（kylin-virtual-keyboard，由 fcitx5 驱动）本来会「一聚焦
-#   输入框就自动弹」——界面打开自动聚焦、微信切好友时都会弹。改成：**只有双击、且
+#   输入框就自动弹」——界面打开自动聚焦、微信切好友时都会弹。改成：**只有单击、且
 #   当前有输入框聚焦时**才弹 —— 点好友/按钮、滚动、双击文件夹都不弹。
 # 做法：
 #   ① fcitx5 侧：LD_PRELOAD 垫片 sheng-osk-gate.so（源码 tools/sheng-osk-gate.c，
 #      **预编译 arm64**）。它拦掉自动弹出 `UserInterfaceManager::showVirtualKeyboard()`，
 #      并用 show/hide 请求维护「当前是否有输入框聚焦」标记：文本框获得焦点→show→
 #      $XDG_RUNTIME_DIR/sheng-osk-textactive=1；失去焦点→hide→0。
-#   ② 守护 sheng-osk-tap.py：只读触摸屏（MT-B，不抢事件）识别**双击**；双击时若标记=1
+#   ② 守护 sheng-osk-tap.py：只读触摸屏（MT-B，不抢事件）识别**单击**；单击时若标记=1
 #      且键盘没显示 → 调 fcitx5 后端 `ShowVirtualKeyboard` 弹出。
 #   ③ 自启：由包装脚本 fcitx5-sheng 拉起 fcitx5（带 LD_PRELOAD）；新增
 #      sheng-osk-tap.desktop 经包装脚本 sheng-osk-tap-run 拉起守护。
 #
-# 本步骤**只做「双击输入框弹出键盘」这一件事**。曾试验并已全部撤销（原因见
+# 本步骤**只做「单击输入框弹出键盘」这一件事**。曾试验并已全部撤销（原因见
 # DEVELOPMENT.md「屏幕键盘弹出偏慢 / 转屏后屏幕键盘尺寸不自适应」）：
 #   - gsettings preload-view-enabled=true（展开快约 38%，但窗口尺寸冻结）
 #   - sheng-osk-rotate 转屏守护（转屏时重启键盘以重建几何）
@@ -935,7 +1076,7 @@ install_logind_inhibit() {
 #     2) /usr/share/dbus-1/services/org.fcitx.Fcitx5.service → D-Bus 按需激活
 #        （登录时 kylin-virtual-keyboard 会先来要这个名字，所以**常常是这条赢**）
 #   原先只有 (1) 带 LD_PRELOAD，于是 (2) 赢的那些开机里 fcitx5 是**裸启动**的：
-#   垫片没进 → 没人写 sheng-osk-textactive → 守护每次双击都正确识别后又
+#   垫片没进 → 没人写 sheng-osk-textactive → 守护每次单击都正确识别后又
 #   「skip (no text field focused)」→ 键盘根本弹不出来。因为取决于谁先跑，
 #   表现为**偶发**；又因为守护 stderr 原先丢进 /dev/null，现象完全不可观测。
 #   修法：两条入口都 exec 同一个包装脚本 fcitx5-sheng（内含 LD_PRELOAD），
@@ -943,9 +1084,9 @@ install_logind_inhibit() {
 #   OSK_TAP_ENV=0 可跳过（默认开）。
 install_osk_tap() {
     local rootdir="$1"
-    echo "==> 屏幕键盘：停用自动弹出，改成「双击输入框」弹出 + 预加载提速..."
+    echo "==> 屏幕键盘：停用自动弹出，改成「单击输入框」弹出..."
 
-    # ① 垫片与双击守护
+    # ① 垫片与单击守护
     install -Dm644 "$SCRIPT_DIR/system_files_openkylin/usr/local/lib/sheng-osk-gate.so" \
         "$rootdir/usr/local/lib/sheng-osk-gate.so"
     install -Dm755 "$SCRIPT_DIR/system_files_openkylin/usr/local/bin/sheng-osk-tap.py" \
@@ -959,24 +1100,30 @@ install_osk_tap() {
     install -Dm644 "$SCRIPT_DIR/system_files_openkylin/etc/xdg/autostart/fcitx5.desktop" \
         "$rootdir/etc/xdg/autostart/fcitx5.desktop"
 
-    # ③ 双击守护包装脚本（把 stderr 落到日志，否则双击为何不弹不可观测）
+    # ③ 单击守护包装脚本（把 stderr 落到日志，否则单击为何不弹不可观测）
     install -Dm755 "$SCRIPT_DIR/system_files_openkylin/usr/local/bin/sheng-osk-tap-run" \
         "$rootdir/usr/local/bin/sheng-osk-tap-run"
     install -Dm644 "$SCRIPT_DIR/system_files_openkylin/etc/xdg/autostart/sheng-osk-tap.desktop" \
         "$rootdir/etc/xdg/autostart/sheng-osk-tap.desktop"
 
-    # 至此只保留「双击输入框弹出键盘」这一项功能。
-    #
-    # 曾经还装过（已按决定移除，理由见 DEVELOPMENT.md 对应条目）：
-    #   - 键盘视图预加载 preload-view-enabled=true（展开快约 38%，但窗口尺寸会冻结）
-    #   - 转屏守护 sheng-osk-rotate（转屏时重启键盘以重建几何）
-    # 两者互相依存且引入的问题多于收益；用户要求回到"只有双击唤醒键盘"的原始状态。
-    # 相关文件（system_files_openkylin/usr/local/bin/sheng-osk-rotate、
-    # etc/systemd/user/sheng-osk-rotate.service、usr/share/glib-2.0/schemas/
-    # 99-sheng-osk.gschema.override、docs/patches/kylin-virtual-keyboard-
-    # preload-rotation.patch）已不再被本函数安装，应从仓库删除。
+    # ④ 键盘弹出提速：预加载视图 + 二进制补丁修掉转屏尺寸冻结。
+    #   - preload-view-enabled=true（系统 gschema override，见
+    #     99-sheng-osk.gschema.override）：QML 视图常驻复用，show->可见
+    #     0.47s -> 0.32s（约快 38%）。
+    #   - 该键会命中上游缺陷「键盘收起时转屏、再打开尺寸冻结」（视图复用后窗口
+    #     尺寸停在创建那一刻）。用 tools/sheng-kvk-rotation-fix.py 把
+    #     handleScreensChanged 与 updateGeometry 两处可见性闸门 NOP 掉，转屏时
+    #     始终按实时 QScreen::geometry() 重算几何；raiseInputAreaIfNecessary
+    #     自带可见性闸门，收起时不会被误抬升。OSK_PRELOAD_ENV=0 可跳过（默认开）。
+    if is_true "${OSK_PRELOAD_ENV:-1}"; then
+        install -Dm644 "$SCRIPT_DIR/system_files_openkylin/usr/share/glib-2.0/schemas/99-sheng-osk.gschema.override" \
+            "$rootdir/usr/share/glib-2.0/schemas/99-sheng-osk.gschema.override"
+        chroot "$rootdir" glib-compile-schemas /usr/share/glib-2.0/schemas/ 2>/dev/null || true
+        python3 "$SCRIPT_DIR/tools/sheng-kvk-rotation-fix.py" "$rootdir" || \
+            echo "WARN: 键盘转屏补丁跳过" >&2
+    fi
 
-    echo "   已装：sheng-osk-gate.so(LD_PRELOAD) + fcitx5-sheng(两条入口) + 双击守护及日志包装 + 两个自启项"
+    echo "   已装：sheng-osk-gate.so(LD_PRELOAD) + fcitx5-sheng(两条入口) + 单击守护及日志包装 + 两个自启项"
 }
 
 # --- Extract once up front (so we can size the image to fit) -----------------
@@ -1035,7 +1182,21 @@ echo "==> Target image size: ${IMAGE_SIZE}"
 #           亮屏即见「指纹失败，5 次机会全用完」。补丁脚本 tools/sheng-fp-thermal-off.sh（仅改 2 字节）。
 #      - fpc1553.ko.zst：去掉内核模块里无条件的 irq_set_irq_wake（指纹 IRQ 不再是唤醒
 #        源）→ **点休眠不再 1.8s 自唤醒**。（vermagic 须匹配注入的内核！）
-# ⚠ 升级内核要重编 fpc1553.ko；升级 xiaomi-sheng-fingerprint 包会覆盖私有 libfprint。
+#      - fpc1553.so（垫片，改名之后就地打）：修 Kylin「删除指纹」的两处缺陷
+#        （详见 tools/sheng-fp-clean-fix.sh 顶部注释，真机复现+验证）：
+#        a. community_ops_clean() 删 Kylin 库行之后才调 fp_device_delete_print()，
+#           却**全程没有 fp_device_open()** → libfprint 直接回 FP_DEVICE_ERROR_NOT_OPEN
+#           （"The device needs to be opened first!"）→ 芯片/TA 模板与驱动 index 条目
+#           都删不掉，而框架把这次清理报成 Success。残留只增不减，占满驱动写死的
+#           FPC1553_MAX_TEMPLATES=5 后**录入直接失败**（“storage space is full”），
+#           且此时 Kylin 侧已无对象可删 —— 只能离线重置。修法：clean 开头补
+#           「没开设备就先开」（复用 community_ops_open 的同步包装），失败则走既有
+#           「清理失败」出口，Kylin 行不动、不产生残留。
+#        b. bio_sto_get_feature_info() 返回值**没判空**就解引用 → 库为空/索引非法
+#           （例如 clean -i -1）时 NULL 解引用，把 biometric-authenticationd 打成
+#           SIGSEGV（真机 coredump 已复现）。
+# ⚠ 升级内核要重编 fpc1553.ko；升级 xiaomi-sheng-fingerprint 包会覆盖私有 libfprint；
+#    升级 biometric-driver-community-multidevice 会重生成 fpc1553.so（本步骤会重打补丁）。
 FINGERPRINT_ENV="${FINGERPRINT_ENV:-1}"     # 0 = 跳过整节
 FINGERPRINT_DEB_URL="${FINGERPRINT_DEB_URL:-https://github.com/ianchb/xiaomi-sheng-fingerprint/releases/download/v0.1.4/xiaomi-sheng-fingerprint_0.1.4_arm64.deb}"
 
@@ -1078,6 +1239,16 @@ PYEOF
             echo "   fpc1553.so 驱动名已打（goodixmoc→fpc1553 @0x8430）"
         else
             echo "   警告: goodixmoc.so 偏移 0x8430 不是 'goodixmoc'（镜像版本变了吗？）——驱动名未打，指纹可能不生效" >&2
+        fi
+
+        # (3b) 修垫片「删除指纹」的两处缺陷（删不掉留残留 / 未判空 SIGSEGV）。
+        #      必须在改名之后打：本脚本按指令与动态符号模式定位，改名不影响定位。
+        if [ -f "$SCRIPT_DIR/tools/sheng-fp-clean-fix.sh" ]; then
+            if sh "$SCRIPT_DIR/tools/sheng-fp-clean-fix.sh" "$dst"; then
+                echo "   fpc1553.so 已修『删除指纹』（clean 前先开设备 + feature info 判空）"
+            else
+                echo "   警告: fpc1553.so 删除缺陷补丁未打上 —— 删除指纹会留残留（见 tools/sheng-fp-clean-fix.sh）" >&2
+            fi
         fi
         local conf="$rootdir/etc/biometric-auth/biometric-drivers.conf"
         if [ -f "$conf" ] && ! grep -q '^\[fpc1553\]' "$conf"; then
@@ -1278,6 +1449,9 @@ for MODE in "${BOOTMODES[@]}"; do
     # Bluetooth HID (mice/keyboards): uhid (BLE) / hidp (BR-EDR) modules.
     printf 'uhid\nhidp\n' > "$ROOTDIR/etc/modules-load.d/sheng-bluetooth-hid.conf"
 
+    # ashmem kernel module (real /dev/ashmem) — fixes the kmre WebView crash.
+    install_ashmem_module "$ROOTDIR"
+
     # Drop any NetworkManager connections the image shipped (foreign profiles).
     rm -f "$ROOTDIR"/etc/NetworkManager/system-connections/*.nmconnection 2>/dev/null || true
 
@@ -1410,10 +1584,24 @@ for MODE in "${BOOTMODES[@]}"; do
         install_gesture_scroll_fix "$ROOTDIR" || echo "WARN: ukui 手势修补步骤返回非零，继续构建" >&2
     fi
 
-    # 6a-8. 屏幕键盘「双击输入框弹出」+ 弹出预加载提速。见 install_osk_tap
+    # 6a-7b. kmre 屏幕键盘修补（安卓输入框里只能输入中文、字母/数字/符号/删除
+    #       无效）。见 install_kmre_vkbd_fix / tools/sheng-kmre-vkbd-fix.py 顶部
+    #       注释。KMRE_VKBD_FIX_ENV=0 可跳过。
+    if is_true "$KMRE_VKBD_FIX_ENV"; then
+        install_kmre_vkbd_fix "$ROOTDIR" || echo "WARN: kmre 屏幕键盘修补步骤返回非零，继续构建" >&2
+    fi
+
+    # 6a-7c. 合成器弹出面板白块（kylin-wlcom 的 realtime blur 取的是上一帧整屏，
+    #        里面还带着面板自己 → 任意局部重绘后出现硬边白块）。见
+    #        install_wlcom_blur_fix 顶部注释。WLCOM_BLUR_FIX_ENV=0 可跳过。
+    if is_true "$WLCOM_BLUR_FIX_ENV"; then
+        install_wlcom_blur_fix "$ROOTDIR" || echo "WARN: 合成器白块修补步骤返回非零，继续构建" >&2
+    fi
+
+    # 6a-8. 屏幕键盘「单击输入框弹出」。见 install_osk_tap
     #       顶部注释（含 fcitx5 两条启动入口的竞态陷阱）。OSK_TAP_ENV=0 可跳过。
     if is_true "${OSK_TAP_ENV:-1}"; then
-        install_osk_tap "$ROOTDIR" || echo "WARN: 屏幕键盘双击步骤返回非零，继续构建" >&2
+        install_osk_tap "$ROOTDIR" || echo "WARN: 屏幕键盘单击步骤返回非零，继续构建" >&2
     fi
 
     # 6a-9. 息屏指纹解锁自动亮屏（手机式：息屏时指纹一碰 → 解锁并自动点亮屏幕）。
@@ -1502,6 +1690,92 @@ FONTCONF
         chmod 0755 "$ROOTDIR/usr/bin/sheng-pwrkey" \
                    "$ROOTDIR/usr/local/bin/sheng-screen-toggle" \
                    "$ROOTDIR/usr/local/bin/sheng-idle-lock" 2>/dev/null || true
+    fi
+
+    # 6g-2.（已废弃 / 未启用）曾尝试用 root 守护进程把 bl_power 钉在 0，阻止"背光断电
+    #     → 触摸固件复位 → 伪输入 → 面板自己亮"。A/B 实测证明无效：停掉它 4 次熄屏仍有
+    #     2 次固件复位，开着它 4 次里 1 次；而且手动 `echo 4 > bl_power` 并不会触发复位
+    #     —— 复位来自熄屏/触摸挂起路径，不是背光电源。真正有效的是 sheng-screen-toggle
+    #     里的"先 EVIOCGRAB 抓触摸、再关屏"。这里不再安装任何东西，文件保留仅为记录。
+
+    # 6g-3. 熄屏"零闪烁"三件套（2026-10-20 真机验证，全部由本步骤固化进镜像）：
+    #   * sheng-dpms：直接走 compositor 的 org_kde_kwin_dpms（dlopen 手搓，无需 wayland 头文件），
+    #     单次 15-60 ms；`kscreen-doctor` 光 Qt 启动就要 300-400 ms。
+    #   * sheng-panel-dark：root 守护进程。熄屏期间按 /run/user/<uid>/sheng-keepdark 把
+    #     bl_power 钉在 4（毫秒级，面板立刻黑）——实测被"伪触摸"点亮后 17-20 ms 内就按回去，
+    #     肉眼看不到闪；唤醒时由 sheng-screen-toggle 写 sheng-lightreq 恢复 bl_power=0。
+    #   * sheng-screen-toggle / sheng-autorotate 由 5b 的 overlay 与步骤 6 安装，这里只做校验。
+    #   * ⚠️ EVIOCGRAB 抓触摸的方案已验证会**弄坏触摸**（合成器收不到 release），已删除。
+    if is_true "${POWER_BLANK_ENV:-1}"; then
+        # --- sheng-dpms: compile inside the target rootfs (the image ships gcc) ---
+        install -Dm644 "$SCRIPT_DIR/docs/sheng-dpms.c" "$ROOTDIR/usr/local/share/sheng/sheng-dpms.c"
+        rm -f "$ROOTDIR/usr/local/bin/sheng-dpms"
+        if chroot "$ROOTDIR" gcc -O2 -o /usr/local/bin/sheng-dpms \
+                /usr/local/share/sheng/sheng-dpms.c >/dev/null 2>&1 \
+                && [ -x "$ROOTDIR/usr/local/bin/sheng-dpms" ]; then
+            echo "    sheng-dpms: built in the rootfs"
+        else
+            echo "WARN: 无法在 rootfs 内编译 sheng-dpms（缺 gcc？）—— 安装 kscreen-doctor 降级包装" >&2
+            cat > "$ROOTDIR/usr/local/bin/sheng-dpms" <<'FALLBACK'
+#!/bin/sh
+# Fallback when the image had no gcc at build time: sheng-screen-toggle calls this
+# for every DPMS change.  It works, but each call costs kscreen-doctor's ~300-400 ms
+# of Qt startup, so the "no visible flash" guarantee is lost (see DEVELOPMENT.md 6g-3).
+exec /usr/bin/kscreen-doctor -d "$1"
+FALLBACK
+        fi
+        chmod 0755 "$ROOTDIR/usr/local/bin/sheng-dpms"
+
+        # --- panel-dark daemon + systemd unit ---
+        install -Dm755 "$SCRIPT_DIR/system_files_openkylin/usr/local/bin/sheng-panel-dark" \
+            "$ROOTDIR/usr/local/bin/sheng-panel-dark"
+        install -Dm644 "$SCRIPT_DIR/system_files_openkylin/etc/systemd/system/sheng-panel-dark.service" \
+            "$ROOTDIR/etc/systemd/system/sheng-panel-dark.service"
+        mkdir -p "$ROOTDIR/etc/systemd/system/multi-user.target.wants"
+        ln -sf "/etc/systemd/system/sheng-panel-dark.service" \
+            "$ROOTDIR/etc/systemd/system/multi-user.target.wants/sheng-panel-dark.service"
+
+        # --- 锁屏下电源键也能熄屏 ---------------------------------------------------
+        # ukui-settings-daemon 的 media-keys 在"会话已锁"时会故意忽略电源键
+        # （getScreenLockState），所以点亮到锁屏页面后按电源键什么都不发生。
+        # sheng-pwrkey-locked 只补这一个缺口：仅当"已锁 + 按键前面板是亮的"才接管，
+        # 未锁屏 / 面板黑（= 这是唤醒）一律不动，因此不会与 media-keys 抢键。
+        install -Dm755 "$SCRIPT_DIR/system_files_openkylin/usr/local/bin/sheng-pwrkey-locked" \
+            "$ROOTDIR/usr/local/bin/sheng-pwrkey-locked"
+        install -Dm644 "$SCRIPT_DIR/system_files_openkylin/etc/systemd/user/sheng-pwrkey-locked.service" \
+            "$ROOTDIR/etc/systemd/user/sheng-pwrkey-locked.service"
+        # 构建期没有用户 session，不能用 systemctl --user enable，直接建软链
+        pwrkdir="$ROOTDIR/home/${USER_NAME}/.config/systemd/user"
+        for pwrktarget in default.target graphical-session.target; do
+            mkdir -p "$pwrkdir/${pwrktarget}.wants"
+            ln -sf "/etc/systemd/user/sheng-pwrkey-locked.service" \
+                "$pwrkdir/${pwrktarget}.wants/sheng-pwrkey-locked.service"
+        done
+        chown -R "${USER_NAME}:${USER_NAME}" "$ROOTDIR/home/${USER_NAME}/.config" 2>/dev/null || true
+
+        # --- 兜底权限（overlay 的 cp -a 保留源权限，源文件在 git 里可能是 644）---
+        chmod 0755 "$ROOTDIR/usr/local/bin/sheng-screen-toggle" \
+                   "$ROOTDIR/usr/local/bin/sheng-panel-dark" \
+                   "$ROOTDIR/usr/local/bin/sheng-autorotate" \
+                   "$ROOTDIR/usr/local/bin/sheng-idle-lock" \
+                   "$ROOTDIR/usr/bin/sheng-pwrkey" 2>/dev/null || true
+        chmod 0644 "$ROOTDIR/etc/systemd/system/sheng-panel-dark.service" 2>/dev/null || true
+
+        # --- 校验：任何一环缺失都大声报出来 ---
+        for f in usr/local/bin/sheng-screen-toggle usr/local/bin/sheng-panel-dark \
+                 usr/local/bin/sheng-dpms usr/local/bin/sheng-autorotate \
+                 usr/local/bin/sheng-pwrkey-locked; do
+            if [ -x "$ROOTDIR/$f" ]; then
+                echo "    ok: /$f"
+            else
+                echo "ERROR: /$f 缺失或不可执行（熄屏修复不完整）" >&2
+            fi
+        done
+        if [ -L "$ROOTDIR/etc/systemd/system/multi-user.target.wants/sheng-panel-dark.service" ]; then
+            echo "    ok: sheng-panel-dark.service enabled"
+        else
+            echo "ERROR: sheng-panel-dark.service 未 enable" >&2
+        fi
     fi
 
     echo "${SYSTEM_HOSTNAME}" > "$ROOTDIR/etc/hostname"

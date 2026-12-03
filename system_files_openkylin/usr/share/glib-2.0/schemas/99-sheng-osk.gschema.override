@@ -34,15 +34,17 @@
 #   shipped keyboard carries it, build with OSK_ROTATE_ENV=0 and keep
 #   OSK_PRELOAD_ENV=1.
 #
-# The other two keys used by the double-tap feature are runtime state, NOT
+# The other two keys used by the tap feature are runtime state, NOT
 # defaults: the gate writes/clears $XDG_RUNTIME_DIR/sheng-osk-textactive, and the
 # tap daemon only reads it.  animation-enabled is deliberately left at its
 # upstream default (true) -- disabling it was measured to change nothing
 # (0.31-0.36 s either way), so it is purely cosmetic.
 #
-# NOTE: install_osk_tap() rewrites the preload-view-enabled line below from
-# OSK_PRELOAD_ENV (default: follow OSK_ROTATE_ENV, i.e. true when the rotate
-# daemon is installed); this file is the source it installs.
+# NOTE: install_osk_tap() installs this file verbatim (preload-view-enabled=true)
+# and applies tools/sheng-kvk-rotation-fix.py — the binary patch that keeps the
+# keyboard resized across rotation while its view is preloaded (equivalent to
+# the sheng-osk-rotate daemon, which is now deprecated). The whole thing is
+# gated by OSK_PRELOAD_ENV (default: on).
 
 [org.ukui.virtualkeyboard]
 preload-view-enabled=true
